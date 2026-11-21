@@ -34,13 +34,18 @@ GB = 1e9
 # 4.6k-token prompt + 300 tokens out. Long chats need more. A model not measured yet shows "not measured", never a guess
 # (a figure measured with a speed-up (DFlash) would not apply to Agent TH's native AR).
 RAM_GB = {
+    # 35B MoE, native AR (no drafter): measured 2026-11-22 with model_runtime.start_model_server on an M5 48 GB: 22.95 GiB peak
+    # at a 4,677-token prompt + 300 tokens out (3,079 tokens: 22.78), 20.7 GiB right after the load.
+    "unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit": 23.0,
     "mlx-community/Qwen3.8-27B-4bit": 31.8,               # dense 27B: prefill peaks above the 35B MoE
     "Qwen/Qwen3-14B-MLX-4bit": 10.2,
     "mlx-community/Qwen3.5-9B-4bit": 8.2,
     "mlx-community/Qwen3.5-2B-OptiQ-4bit": 4.3,
 }
 RAM_NOTE = "วัดที่ prompt 4.6k token · บทสนทนายาวใช้มากกว่านี้"
-RAM_NOTES: dict[str, str] = {}
+RAM_NOTES: dict[str, str] = {
+    "unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit": "วัดที่ prompt 4.7k token · โหมด AR ไม่มีตัวเร่ง · แชตยาวใช้มากกว่านี้ (เครื่อง 32 GB ขึ้นไป)",
+}
 VISION = {"Qwen3 14B"}  # labels of text-only families (the rest read images)
 
 
