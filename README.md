@@ -231,7 +231,7 @@ START → react (agent คุมเองทั้งหมด) → END
 |---|---|---|
 | `TEMPERATURE` | 0.1 | คำตอบ deterministic, เหมาะกับ tool calling |
 | `THINKING_BUDGET` | 1024 tokens (High) | จำกัดการคิดก่อนตอบ; เลือก Low 256 / Medium 512 / High 1024 / xhigh 2048 / Max 4096 ผ่าน Settings |
-| `MAX_TOKENS` | 8192 tokens | เพดานรวมของ thinking และคำตอบ (ไม่ใช่งบคิดเพียงอย่างเดียว) |
+| `MAX_TOKENS` | 16384 tokens | เพดานรวมของ thinking และคำตอบ (ไม่ใช่งบคิดเพียงอย่างเดียว) |
 | `REPETITION_PENALTY` | 1.05 | กัน thinking loop ซ้ำ ๆ โดยไม่กระทบ JSON ของ tool call |
 | `RECURSION_LIMIT` | 60 | จำนวน step สูงสุดต่อ 1 query (รองรับ research 4 ขั้นตอน × ~12 tool calls) |
 | `APC_ENABLED` | 1 | เปิด mlx_vlm Automatic Prefix Caching |

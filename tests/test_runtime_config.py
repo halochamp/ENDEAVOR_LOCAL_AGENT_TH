@@ -124,7 +124,7 @@ class SharedRuntimeConfigTests(unittest.TestCase):
                 extra_body={"enable_thinking": False},
             )
         self.assertEqual(thinking["extra_body"]["thinking_budget"], 2048)
-        self.assertEqual(thinking["max_tokens"], 8192)
+        self.assertEqual(thinking["max_tokens"], config.MAX_TOKENS)
         self.assertNotIn("thinking_budget", no_think["extra_body"])
         self.assertIs(no_think["extra_body"]["enable_thinking"], False)
 

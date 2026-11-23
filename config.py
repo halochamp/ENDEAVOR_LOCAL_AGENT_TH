@@ -80,7 +80,7 @@ MODEL_CHOICES = tuple(spec.repo_id for spec in REGISTRY.selectable_models)
 MODEL_LABELS = {spec.repo_id: spec.label for spec in REGISTRY.selectable_models}
 
 TEMPERATURE     = float(os.getenv("V2_TEMPERATURE",     "0.1"))
-MAX_TOKENS      = int(os.getenv("V2_MAX_TOKENS",        "8192"))  # Shared ceiling for thinking + response; enough answer headroom at Max budget.
+MAX_TOKENS      = int(os.getenv("V2_MAX_TOKENS",        "16384"))  # Shared ceiling for thinking + response; 16384 leaves long-answer headroom even at Max thinking budget.
 # mlx_vlm.server accepts thinking_budget as a top-level request field.
 THINKING_BUDGET = int(os.getenv("V2_THINKING_BUDGET",   "1024"))
 # Older .env files can still explicitly request the retired xhigh=1536.
