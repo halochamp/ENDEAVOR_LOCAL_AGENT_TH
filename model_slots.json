@@ -11,7 +11,7 @@
   "slots": [
     {
       "slot_id": "qwen35-9b-ar",
-      "label": "Qwen3.5 9B · VLM",
+      "label": "Qwen3.5 9B · AR",
       "selectable": true,
       "kind": "target_only",
       "target": {
@@ -33,7 +33,7 @@
     },
     {
       "slot_id": "qwen35-2b-ar",
-      "label": "Qwen3.5 2B · VLM",
+      "label": "Qwen3.5 2B · AR",
       "selectable": true,
       "kind": "target_only",
       "target": {
@@ -55,7 +55,7 @@
     },
     {
       "slot_id": "qwen3-14b-ar",
-      "label": "Qwen3 14B · text",
+      "label": "Qwen3 14B · AR",
       "selectable": true,
       "kind": "target_only",
       "target": {

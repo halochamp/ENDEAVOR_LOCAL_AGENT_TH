@@ -4,7 +4,7 @@
   "models": [
     {
       "repo_id": "mlx-community/Qwen3.5-9B-4bit",
-      "label": "Qwen3.5 9B · VLM",
+      "label": "Qwen3.5 9B · AR",
       "role": "default",
       "selectable": true,
       "ram_warning_below_gib": null,
@@ -16,7 +16,7 @@
     },
     {
       "repo_id": "mlx-community/Qwen3.5-2B-OptiQ-4bit",
-      "label": "Qwen3.5 2B · VLM",
+      "label": "Qwen3.5 2B · AR",
       "role": "light",
       "selectable": true,
       "ram_warning_below_gib": null,
@@ -28,7 +28,7 @@
     },
     {
       "repo_id": "Qwen/Qwen3-14B-MLX-4bit",
-      "label": "Qwen3 14B · text",
+      "label": "Qwen3 14B · AR",
       "role": "text",
       "selectable": true,
       "ram_warning_below_gib": null,

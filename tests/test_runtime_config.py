@@ -52,9 +52,9 @@ class SharedRuntimeConfigTests(unittest.TestCase):
 
     def test_labels_options_and_default_server_contract(self) -> None:
         settings = config.get_runtime_settings()
-        self.assertEqual(config.get_model_label(), "Qwen3.5 9B · VLM")
-        self.assertEqual(config.MODEL_LABELS[config.LIGHT_VLM_MODEL], "Qwen3.5 2B · VLM")
-        self.assertEqual(config.MODEL_LABELS[config.TEXT_MODEL], "Qwen3 14B · text")
+        self.assertEqual(config.get_model_label(), "Qwen3.5 9B · AR")
+        self.assertEqual(config.MODEL_LABELS[config.LIGHT_VLM_MODEL], "Qwen3.5 2B · AR")
+        self.assertEqual(config.MODEL_LABELS[config.TEXT_MODEL], "Qwen3 14B · AR")
         self.assertEqual(config.MODEL_LABELS[config.BALANCED_VLM_MODEL], "Qwen3.8 27B · VLM")
         self.assertEqual(config.MODEL_LABELS[config.HIGH_QUALITY_MODEL], "Qwen3.6 35B · VLM")
         self.assertEqual(config.get_thinking_budget_label(), "High")
