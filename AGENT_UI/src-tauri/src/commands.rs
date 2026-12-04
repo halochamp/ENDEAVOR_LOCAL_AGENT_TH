@@ -298,7 +298,8 @@ pub fn set_compact(app: AppHandle, state: State<'_, WindowMode>, compact: bool) 
                 let _ = w.set_position(pos);
             }
             None => {
-                let _ = w.set_size(LogicalSize::new(crate::DEFAULT_W, crate::DEFAULT_H));
+                let (dw, dh) = crate::default_window_size(crate::primary_screen_logical(&app));
+                let _ = w.set_size(LogicalSize::new(dw, dh));
             }
         }
     }

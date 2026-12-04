@@ -128,22 +128,32 @@ body {
   padding: 0 16px 0 80px; /* 80px for macOS traffic lights */
   height: 38px;
   display: flex; align-items: center; gap: 10px;
+  flex-wrap: nowrap; min-width: 0; overflow: hidden;  /* one line always: narrow windows drop detail instead of wrapping */
   -webkit-app-region: drag;
   flex-shrink: 0;
 }
-.h-title { font-size: 12px; font-weight: 600; color: var(--text-bright); }
+.h-title { font-size: 12px; font-weight: 600; color: var(--text-bright); white-space: nowrap; flex: 0 0 auto; }
+.h-title-short { display: none; }
 .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .dot.green { background: var(--green); }
 .dot.red   { background: var(--red); }
 .dot.gray  { background: var(--divider-hover); }
-.h-label { font-size: 10px; color: var(--text-faint); }
+.h-label { font-size: 10px; color: var(--text-faint); white-space: nowrap; flex: 0 0 auto; }
 .h-model {
   font-size: 10px; color: var(--text-faint);
   max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 1px 6px; border: 1px solid var(--bg4); border-radius: 4px;
+  flex: 0 1 auto; min-width: 56px;  /* the model name is the first thing to give way (ellipsis) */
 }
 .h-model:empty { display: none; }
-.h-spacer { flex: 1; }
+.h-spacer { flex: 1 1 0; min-width: 0; }
+.h-btn, .skill-badge, #header .dot { flex: 0 0 auto; white-space: nowrap; }
+/* Narrow window: keep status dots and buttons, drop wording in this order (least important first):
+   long title -> short title, Internet word, MLX word, the model chip. Never wrap to a second line. */
+@media (max-width: 900px) { .h-title-full { display: none; } .h-title-short { display: inline; } }
+@media (max-width: 700px) { #lbl-net { display: none; } }
+@media (max-width: 600px) { #lbl-mlx { display: none; } #header { padding-left: 76px; gap: 8px; } }
+@media (max-width: 520px) { #lbl-model { display: none; } }
 .skill-badge {
   font-size: 10px; padding: 2px 8px; border-radius: 3px;
   background: transparent; color: var(--accent); border: 1px solid var(--accent);
@@ -775,14 +785,14 @@ body { font-size: 14px; }
 <!-- Loading overlay -->
 <div id="loading">
   <div class="loading-logo">ENDEAVOR</div>
-  <div class="loading-sub">Agent TH</div>
+  <div class="loading-sub">AGENT TH</div>
   <div class="loading-spinner"></div>
   <div id="loading-log">กำลังเริ่มต้น...</div>
 </div>
 
 <!-- Header -->
 <div id="header">
-  <span class="h-title">ENDEAVOR LOCAL AGENT TH</span>
+  <span class="h-title" title="ENDEAVOR LOCAL AGENT TH"><span class="h-title-full">ENDEAVOR LOCAL AGENT TH</span><span class="h-title-short">ENDEAVOR</span></span>
   <span class="h-model" id="lbl-model" title="local model"></span>
   <div class="dot gray" id="dot-mlx" title="MLX Server"></div>
   <span class="h-label" id="lbl-mlx">MLX</span>

@@ -9,10 +9,33 @@ mod models;
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
-pub const DEFAULT_W: f64 = 1280.0;
-pub const DEFAULT_H: f64 = 820.0;
-pub const MIN_W: f64 = 900.0;
-pub const MIN_H: f64 = 600.0;
+pub const DEFAULT_W: f64 = 720.0; // used only when the screen size is unknown
+pub const DEFAULT_H: f64 = 700.0;
+pub const MIN_W: f64 = 640.0;
+pub const MIN_H: f64 = 500.0;
+const MAX_DEFAULT_W: f64 = 900.0;
+const MAX_DEFAULT_H: f64 = 780.0;
+
+/// Size the window opens at: at most half the screen width and 85% of its height (the user can enlarge it),
+/// never below the minimum, never above MAX_DEFAULT_*. `screen` is the primary monitor's logical size;
+/// None (unknown) falls back to DEFAULT_W x DEFAULT_H.
+pub fn default_window_size(screen: Option<(f64, f64)>) -> (f64, f64) {
+    match screen {
+        Some((w, h)) if w > 0.0 && h > 0.0 => (
+            (w * 0.5).clamp(MIN_W, MAX_DEFAULT_W).min(w),
+            (h * 0.85).clamp(MIN_H, MAX_DEFAULT_H).min(h),
+        ),
+        _ => (DEFAULT_W, DEFAULT_H),
+    }
+}
+
+pub fn primary_screen_logical(app: &tauri::AppHandle) -> Option<(f64, f64)> {
+    let monitor = app.primary_monitor().ok().flatten()?;
+    let scale = monitor.scale_factor();
+    let size = monitor.size();
+    if scale <= 0.0 { return None; }
+    Some((size.width as f64 / scale, size.height as f64 / scale))
+}
 
 /// The page may only ever show the app itself; any other navigation goes to the browser (web links) or nowhere.
 fn is_app_url(url: &tauri::Url) -> bool {
@@ -71,9 +94,10 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let opener = app.handle().clone();
+            let (start_w, start_h) = default_window_size(primary_screen_logical(&handle));
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("ENDEAVOR LOCAL AGENT TH")
-                .inner_size(DEFAULT_W, DEFAULT_H)
+                .inner_size(start_w, start_h)
                 .min_inner_size(MIN_W, MIN_H)
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
                 .hidden_title(true)
@@ -97,4 +121,26 @@ pub fn run() {
             handle.state::<std::sync::Arc<agent::Agent>>().shutdown();
         }
     });
+}
+
+#[cfg(test)]
+mod window_size_tests {
+    use super::*;
+
+    #[test]
+    fn opens_at_most_half_the_screen_width() {
+        assert_eq!(default_window_size(Some((1440.0, 900.0))), (720.0, 765.0));
+        let (w, h) = default_window_size(Some((1512.0, 982.0)));
+        assert_eq!((w, h), (756.0, 780.0));
+        let (w, _) = default_window_size(Some((3840.0, 2160.0)));
+        assert!(w <= 900.0, "a huge screen never opens the old 1280 wide window");
+    }
+
+    #[test]
+    fn small_or_unknown_screens_stay_usable() {
+        let (w, h) = default_window_size(Some((1024.0, 600.0)));
+        assert!(w >= MIN_W && h >= MIN_H && w <= 1024.0 && h <= 600.0);
+        assert_eq!(default_window_size(None), (DEFAULT_W, DEFAULT_H));
+        assert_eq!(default_window_size(Some((0.0, 0.0))), (DEFAULT_W, DEFAULT_H));
+    }
 }
