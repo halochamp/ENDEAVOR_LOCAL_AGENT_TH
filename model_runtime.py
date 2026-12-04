@@ -410,7 +410,13 @@ def shared_max_server_status(*, port: int | None = None) -> dict:
     result["selected_model"] = loaded
     result["healthy"] = health.get("status") == "healthy" and loaded in config.MODEL_CHOICES
     result["state"] = "shared_ready" if result["healthy"] else "unhealthy"
-    if not result["healthy"]:
+    if not result["healthy"] and loaded and loaded not in config.MODEL_CHOICES and health.get("status") == "healthy":
+        # The server is fine, but it runs a model this app has no prompt/profile for: say so plainly instead of
+        # silently staying on the previously saved model.
+        result["state"] = "unsupported_model"
+        result["unsupported_model"] = True
+        result["error"] = f"server ใช้ {loaded.split('/')[-1]} ที่ TH ไม่รองรับ"
+    elif not result["healthy"]:
         result["error"] = f"external server model {loaded!r} is unsupported"
     return result
 

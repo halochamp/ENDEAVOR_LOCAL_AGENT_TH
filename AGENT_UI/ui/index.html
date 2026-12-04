@@ -146,6 +146,7 @@ body {
   flex: 0 1 auto; min-width: 56px;  /* the model name is the first thing to give way (ellipsis) */
 }
 .h-model:empty { display: none; }
+.h-model.warn { color: var(--red); border-color: var(--red); }
 .h-spacer { flex: 1 1 0; min-width: 0; }
 .h-btn, .skill-badge, #header .dot { flex: 0 0 auto; white-space: nowrap; }
 /* Narrow window: keep status dots and buttons, drop wording in this order (least important first):

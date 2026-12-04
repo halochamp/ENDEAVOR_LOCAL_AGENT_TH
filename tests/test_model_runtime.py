@@ -198,6 +198,29 @@ class ModelRuntimeOwnershipTests(unittest.TestCase):
         self.assertEqual(config.get_model(), max_model)
         kill.assert_not_called()
 
+    def test_shared_status_names_an_unsupported_server_model(self) -> None:
+        config._current_server_mode = "shared_max"
+        before = config.get_model()
+        other = "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4"
+        self.assertNotIn(other, config.MODEL_CHOICES)
+        max_cmd = (
+            "/opt/python /tmp/ENDEAVOR_LOCAL_AGENT_MAX_VLM/scripts/"
+            "run_vlm_server_patched.py --model x --port 8085"
+        )
+        with mock.patch.object(runtime, "_listener_pids", return_value=[123]), \
+             mock.patch.object(runtime, "_process_command", return_value=max_cmd), \
+             mock.patch.object(runtime, "probe_model_health", return_value={
+                 "status": "healthy", "loaded_model": other,
+             }):
+            status = runtime.model_server_status()
+        self.assertFalse(status["healthy"])
+        self.assertEqual(status["state"], "unsupported_model")
+        self.assertTrue(status["unsupported_model"])
+        self.assertEqual(status["loaded_model"], other)
+        self.assertIn("ที่ TH ไม่รองรับ", status["error"])
+        self.assertIn("Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4", status["error"])
+        self.assertEqual(config.get_model(), before)  # never silently adopted
+
     def test_shared_status_accepts_lightweight_2b_when_max_owns_it(self) -> None:
         config._current_server_mode = "shared_max"
         max_model = config.LIGHT_VLM_MODEL

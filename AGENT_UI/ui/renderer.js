@@ -166,6 +166,12 @@ async function connect() {
     wsSend({ type: 'get_workspace_mentions' })
     wsSend({ type: 'get_focus_mentions' })
     wsSend({ type: 'get_approved_edit_folders' })
+    // Ask for the model server's state right away and keep checking: a server running a model TH does not
+    // support must be named in the header without opening Settings (see unsupportedServerModel).
+    wsSend({ type: 'get_model_server_status' })
+    if (!backgroundModelStatusTimer) {
+      backgroundModelStatusTimer = setInterval(() => { if (wsConnected) wsSend({ type: 'get_model_server_status' }) }, 30000)
+    }
     if (activePanel === 'settings') {
       wsSend({ type: 'get_runtime_settings' })
       wsSend({ type: 'get_model_server_status' })
@@ -776,9 +782,18 @@ function setDot(dotId, lblId, up, label) {
 // The local model the agent actually calls (config.MODEL, sent in the status payload).
 // Show the short name in the header; full id on hover. Empty model → label stays blank
 // (CSS hides it).
+let backgroundModelStatusTimer = null  // 30 s status check that runs whatever panel is open
+let unsupportedServerModel = ''  // set while the shared server runs a model this app does not support
 function setModelLabel(model) {
   const el = document.getElementById('lbl-model')
   if (!el) return
+  el.classList.toggle('warn', !!unsupportedServerModel)
+  if (unsupportedServerModel) {
+    const name = unsupportedServerModel.split('/').pop()
+    el.textContent = '⚠ ' + shortModelName(unsupportedServerModel)
+    el.title = `server ใช้ ${name} ที่ TH ไม่รองรับ`
+    return
+  }
   if (!model) { el.textContent = ''; el.title = 'local model'; return }
   el.textContent = shortModelName(model)
   el.title = 'local model: ' + model
@@ -2519,6 +2534,14 @@ function saveRuntimeSettings() {
 
 function applyModelServerStatus(ev) {
   modelServerSettings = { ...modelServerSettings, ...ev }
+  if (ev.type === 'model_server_status' && 'state' in ev) {
+    const bad = ev.unsupported_model ? String(ev.loaded_model || '') : ''
+    if (bad !== unsupportedServerModel) {
+      unsupportedServerModel = bad
+      if (bad) addSystem(`⚠ server ใช้ ${bad.split('/').pop()} ที่ TH ไม่รองรับ — หัวหน้าต่างแสดงชื่อ model ของ server แล้ว; เปลี่ยน model ของ server เป็นตัวที่ TH รองรับก่อนใช้งาน`)
+      setModelLabel(runtimeSettings.model)
+    }
+  }
   const dot = document.getElementById('model-server-status-dot')
   const text = document.getElementById('model-server-status-text')
   const title = document.getElementById('model-server-title')
@@ -2533,7 +2556,7 @@ function applyModelServerStatus(ev) {
 
   if (dot) {
     dot.classList.toggle('on', !!modelServerSettings.healthy)
-    dot.classList.toggle('err', ['foreign', 'ambiguous', 'error', 'unhealthy'].includes(String(modelServerSettings.state || '')))
+    dot.classList.toggle('err', ['foreign', 'ambiguous', 'error', 'unhealthy', 'unsupported_model'].includes(String(modelServerSettings.state || '')))
   }
   if (text) text.textContent = modelServerStatusText(modelServerSettings)
   if (title) {
