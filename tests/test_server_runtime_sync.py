@@ -7,7 +7,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 os.environ.setdefault("AGENT_SERVER_TOKEN", "test-runtime-sync-token")
 
@@ -100,7 +101,7 @@ class ServerRuntimeSyncTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertEqual(srv._config.get_thinking_budget(), 512)
         self.assertEqual(srv._config.get_server_port(), 8091)
-        rebuild.assert_called_once_with()
+        rebuild.assert_called_once_with(reload_prompts=False)  # budget/port only: the prompt is not reloaded
 
     def test_watchdog_sync_adopts_external_standalone_model_before_reconcile(self) -> None:
         model = srv._config.TEXT_MODEL
@@ -196,6 +197,101 @@ class ServerRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(result["server_mode"], "standalone")
         self.assertEqual(result["model"], cfg.DEFAULT_MODEL)
         self.assertEqual(cfg.get_standalone_model(), cfg.DEFAULT_MODEL)
+
+    def test_model_switch_reloads_prompts_and_reports_the_loaded_prompt_file(self) -> None:
+        cfg = srv._config
+        other = "mlx-community/Qwen3.5-2B-OptiQ-4bit"
+        self.assertNotEqual(cfg.DEFAULT_MODEL, other)
+        warm = AsyncMock(return_value={"ready": True, "prefix_tokens": 18499, "seconds": 3.2})
+        with patch.object(srv, "_rebuild_runtime_llms") as rebuild, \
+             patch.object(srv, "_prepare_base_prompt_after_switch", new=warm), \
+             patch.object(srv, "_start_owner_model_server", return_value={"healthy": True}), \
+             patch.object(srv, "_restart_owner_model_server"):
+            switched = asyncio.run(srv._apply_runtime_settings(other, 1024, "standalone", 8085))
+            budget_only = asyncio.run(srv._apply_runtime_settings(other, 512, "standalone", 8085))
+        self.assertEqual(switched["switch_state"], "ready")
+        self.assertEqual(switched["model_label"], cfg.MODEL_LABELS[other])
+        self.assertEqual(switched["base_prompt"]["file"], "system/qwen35_2b.py")
+        self.assertGreater(switched["base_prompt"]["chars"], 1000)
+        self.assertEqual(len(switched["base_prompt"]["sha12"]), 12)
+        self.assertIs(switched["base_prompt"]["ready"], True)       # the real warm result is reported
+        self.assertEqual(switched["base_prompt"]["prefix_tokens"], 18499)
+        self.assertNotIn("base_prompt", budget_only)
+        warm.assert_awaited_once()                                  # warmed on the model change, not on a budget change
+        reloads = [c.kwargs.get("reload_prompts") for c in rebuild.call_args_list]
+        self.assertEqual(reloads, [True, False])  # model change reloads system/<model>.py, budget-only does not
+
+    def test_prepare_base_prompt_reports_stopped_busy_timeout_and_success(self) -> None:
+        run = lambda: asyncio.run(srv._prepare_base_prompt_after_switch())
+        with patch.object(srv, "_model_server_status", return_value={"running": False, "healthy": False}), \
+             patch.object(srv, "_warm_base_prompt_sync") as warm:
+            self.assertEqual(run(), {"ready": False, "reason": "server_stopped"})
+            warm.assert_not_called()  # nothing to prefill into: never touch a stopped server
+        with patch.object(srv, "_model_server_status", return_value={"running": True, "healthy": True}), \
+             patch.object(srv, "_warm_base_prompt_sync", return_value={"ready": True, "prefix_tokens": 7}) as warm:
+            self.assertEqual(run(), {"ready": True, "prefix_tokens": 7})
+            warm.assert_called_once_with()
+
+            async def busy_case():
+                async with srv._busy:
+                    return await srv._prepare_base_prompt_after_switch()
+            self.assertEqual(asyncio.run(busy_case()), {"ready": False, "reason": "agent_busy"})
+        import time as _time
+        with patch.object(srv, "_model_server_status", return_value={"running": True}), \
+             patch.object(srv, "_BASE_WARM_TIMEOUT_SECONDS", 0.05), \
+             patch.object(srv, "_warm_base_prompt_sync", side_effect=lambda: _time.sleep(0.3) or {"ready": True}):
+            self.assertEqual(run(), {"ready": False, "reason": "warm_timeout"})
+
+    def test_warm_base_prompt_runs_one_disposable_turn_and_cleans_up(self) -> None:
+        msg = SimpleNamespace(usage_metadata={"input_tokens": 18168})
+        calls = {}
+
+        class FakeApp:
+            def stream(self, payload, config=None, stream_mode=None):
+                calls["payload"], calls["thread"] = payload, config["configurable"]["thread_id"]
+                yield {"model": {"messages": [msg]}}
+                yield {"tools": {"messages": []}}
+
+        purged = []
+        with patch.object(srv._state, "app", FakeApp()), patch.object(srv._state, "_db_conn", object()), \
+             patch.object(srv, "_purge_thread", side_effect=lambda conn, tid: purged.append(tid)):
+            result = srv._warm_base_prompt_sync()
+        self.assertTrue(result["ready"]); self.assertEqual(result["prefix_tokens"], 18168)
+        self.assertEqual(calls["thread"], "__cache_warm__")  # throw-away thread, never the user's
+        self.assertEqual(calls["payload"], {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(purged, ["__cache_warm__", "__cache_warm__"])  # purged before and after
+
+        class BrokenApp:
+            def stream(self, *a, **k):
+                raise ConnectionError("server down")
+        purged.clear()
+        with patch.object(srv._state, "app", BrokenApp()), patch.object(srv._state, "_db_conn", object()), \
+             patch.object(srv, "_purge_thread", side_effect=lambda conn, tid: purged.append(tid)):
+            failed = srv._warm_base_prompt_sync()
+        self.assertEqual((failed["ready"], failed["reason"]), (False, "ConnectionError"))
+        self.assertEqual(purged[-1], "__cache_warm__")  # cleaned up even on failure
+
+    def test_rebuild_reloads_prompt_files_only_when_asked(self) -> None:
+        with patch("system.reload_prompts", return_value=["qwen35_9b"]) as reload, \
+             patch.object(srv._graph, "invalidate_llm_cache"), patch.object(srv._planner, "invalidate_llm_cache"), \
+             patch.object(srv._summarize_tool, "invalidate_llm_cache"), \
+             patch.object(srv._state, "_rebuild_app"), patch.object(srv._state, "_get_skill_tools", return_value=[]):
+            srv._rebuild_runtime_llms()
+            reload.assert_not_called()
+            srv._rebuild_runtime_llms(reload_prompts=True)
+            reload.assert_called_once_with()
+
+    def test_owner_file_model_change_triggers_a_prompt_reload(self) -> None:
+        cfg = srv._config
+        other = "mlx-community/Qwen3.5-2B-OptiQ-4bit"
+        def adopt():
+            cfg._current_model = other
+            return True
+        with patch.object(cfg, "refresh_runtime_settings_from_file", side_effect=adopt), \
+             patch.object(srv, "_model_server_status", return_value={"healthy": False}), \
+             patch.object(srv, "_rebuild_runtime_llms") as rebuild:
+            self.assertTrue(srv._sync_runtime_settings_from_owner_file_if_idle())
+        rebuild.assert_called_once_with(reload_prompts=True)
 
     def test_shared_model_server_action_is_read_only(self) -> None:
         srv._config.set_runtime_settings(

@@ -16,6 +16,7 @@ The project is a local Thai-capable agent built around a local MLX model and Lan
 Important components documented by the project include:
 
 - `react.py` / planner logic — model/tool reasoning and planning;
+- `system/<model>.py` — one main system prompt per model (selected by the active model repo, `system/__init__.py`; reloaded from disk when the model changes, then prepared on the running model server with one disposable greeting turn on thread `__cache_warm__`; the switch result reports the real outcome as `base_prompt.ready`);
 - `graph.py` — LangGraph state/routing/retry behavior;
 - `llm.py` — local OpenAI-compatible MLX client;
 - `runtime_common.py` — shared turn/runtime behavior used by CLI and the desktop-app backend path;

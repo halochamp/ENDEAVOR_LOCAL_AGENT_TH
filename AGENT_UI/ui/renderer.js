@@ -2288,6 +2288,10 @@ function applyRuntimeSettings(ev) {
     switching: !!ev.switching,
     switch_state: String(ev.switch_state || (ev.switching ? 'switching' : runtimeSettings.switch_state || 'idle')),
     error: String(ev.error || ''),
+    // Set only by a model switch (model_label + base_prompt); kept while the state stays 'ready', dropped otherwise.
+    switch_notice: ev.base_prompt
+      ? { label: String(ev.model_label || ''), base_prompt: ev.base_prompt }
+      : (String(ev.switch_state || '') === 'ready' ? (runtimeSettings.switch_notice || null) : null),
     model_options: Array.isArray(ev.model_options) ? ev.model_options : runtimeSettings.model_options,
     thinking_options: Array.isArray(ev.thinking_options) ? ev.thinking_options : runtimeSettings.thinking_options,
     server_mode_options: Array.isArray(ev.server_mode_options) ? ev.server_mode_options : runtimeSettings.server_mode_options,
@@ -2382,7 +2386,7 @@ function applyRuntimeSettings(ev) {
   if (think) think.disabled = runtimeSettings.switching
   if (port) port.disabled = locked
   if (status) {
-    status.textContent = runtimeStatusText(runtimeSettings.error, runtimeSettings.switch_state)
+    status.textContent = runtimeStatusText(runtimeSettings.error, runtimeSettings.switch_state, runtimeSettings.switch_notice)
       || (runtimeSettings.shared_server
         ? `external :${runtimeSettings.server_port} · ${runtimeSettings.model}`
         : runtimeSettings.runtime_locked

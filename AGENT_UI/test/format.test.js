@@ -70,6 +70,29 @@ test('runtimeStatusText exposes runtime switch lifecycle', () => {
   assert.strictEqual(runtimeStatusText('boom', 'error'), '⚠ boom')
 })
 
+test('runtimeStatusText reports whether the switched model base system prompt was really prepared', () => {
+  const lbl = 'Qwen3.5 2B · AR'
+  assert.strictEqual(
+    runtimeStatusText('', 'ready', { label: lbl, base_prompt: { file: 'system/qwen35_2b.py', ready: true, prefix_tokens: 18499 } }),
+    '✓ สลับเป็น Qwen3.5 2B · AR แล้ว · เตรียม system prompt ของโมเดลนี้เรียบร้อย (18,499 token) พร้อมใช้งาน',
+  )
+  assert.strictEqual(
+    runtimeStatusText('', 'ready', { label: lbl, base_prompt: { ready: true } }),
+    '✓ สลับเป็น Qwen3.5 2B · AR แล้ว · เตรียม system prompt ของโมเดลนี้เรียบร้อย พร้อมใช้งาน',
+  )
+  assert.strictEqual(
+    runtimeStatusText('', 'ready', { label: lbl, base_prompt: { ready: false, reason: 'warm_timeout' } }),
+    '⚠ สลับเป็น Qwen3.5 2B · AR แล้ว แต่ยังเตรียม system prompt ไม่สำเร็จ (warm_timeout) · ใช้งานได้ แต่ข้อความแรกจะช้ากว่าปกติ',
+  )
+  assert.strictEqual(
+    runtimeStatusText('', 'ready', { label: lbl, base_prompt: { file: 'system/qwen35_2b.py' } }),
+    '✓ สลับเป็น Qwen3.5 2B · AR แล้ว · โหลด system prompt ของโมเดลนี้แล้ว (system/qwen35_2b.py)',
+  )
+  assert.strictEqual(runtimeStatusText('', 'ready', null), '✓ Runtime พร้อมใช้งาน')
+  assert.strictEqual(runtimeStatusText('', 'switching', { label: lbl, base_prompt: { ready: true } }), '⏳ กำลังปรับ Runtime…')
+  assert.strictEqual(runtimeStatusText('boom', 'ready', { label: lbl, base_prompt: { ready: true } }), '⚠ boom')
+})
+
 test('modelServerStatusText distinguishes local and external server states', () => {
   assert.strictEqual(modelServerStatusText({
     state: 'ready', healthy: true, loaded_model: 'Qwen/Qwen3-14B-MLX-4bit',

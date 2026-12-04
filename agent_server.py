@@ -434,6 +434,70 @@ def _runtime_settings_payload(
     }
 
 
+_BASE_WARM_THREAD_ID = "__cache_warm__"
+_BASE_WARM_TIMEOUT_SECONDS = 120.0
+
+
+def _warm_base_prompt_sync() -> dict:
+    """Prepare the active model's base system prompt: one disposable greeting through the real graph.
+
+    The graph sends exactly the system prompt + tool schema a real first turn sends, so the server's
+    prompt cache holds that prefix afterwards (same approach as the CLI's startup warm). Runs on a
+    throw-away thread id that is purged before and after, so nothing reaches the user's history.
+    Returns {"ready": bool, "reason": str, "prefix_tokens": int|None, "seconds": float}."""
+    started = time.monotonic()
+    tokens = None
+    cfg = {"recursion_limit": RECURSION_LIMIT, "configurable": {"thread_id": _BASE_WARM_THREAD_ID}}
+    try:
+        _purge_thread(_state._db_conn, _BASE_WARM_THREAD_ID)
+        for chunk in _state.app.stream({"messages": [{"role": "user", "content": "hi"}]},
+                                       config=cfg, stream_mode="updates"):
+            for update in (chunk or {}).values():
+                for message in (update.get("messages") or []) if isinstance(update, dict) else []:
+                    used = (getattr(message, "usage_metadata", None) or {}).get("input_tokens")
+                    if tokens is None and isinstance(used, int) and used > 0:
+                        tokens = used
+        return {"ready": True, "prefix_tokens": tokens, "seconds": round(time.monotonic() - started, 1)}
+    except Exception as exc:
+        log.warning("base system prompt warm failed (%s)", type(exc).__name__)
+        return {"ready": False, "reason": type(exc).__name__, "seconds": round(time.monotonic() - started, 1)}
+    finally:
+        try:
+            _purge_thread(_state._db_conn, _BASE_WARM_THREAD_ID)
+        except Exception:
+            pass
+
+
+async def _prepare_base_prompt_after_switch() -> dict:
+    """Warm the new model's base prompt after a switch and report what really happened (never assumed)."""
+    try:
+        status = await asyncio.to_thread(_model_server_status)
+    except Exception:
+        status = {}
+    if not (status.get("healthy") or status.get("running")):
+        return {"ready": False, "reason": "server_stopped"}
+    if _busy.locked():
+        return {"ready": False, "reason": "agent_busy"}
+    async with _busy:
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_warm_base_prompt_sync), _BASE_WARM_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            return {"ready": False, "reason": "warm_timeout"}
+
+
+def _model_switch_notice(warm: dict | None = None) -> dict:
+    """What the user is told after a model switch: the model, the system prompt file it uses, and whether
+    that base prompt was really prepared (``warm`` = the result of the warm that just ran, if any)."""
+    model = get_model()
+    label = _config.MODEL_LABELS.get(model, model)
+    try:
+        import system as _system_prompts
+        prompt = _system_prompts.prompt_info_for(model)
+    except Exception:
+        prompt = {}
+    return {"model": model, "label": label, "base_prompt": {**prompt, **(warm or {})}}
+
+
 def _edit_access_payload(*, state: dict | None = None, error: str = "") -> dict:
     current = state or _load_edit_access_state()
     return {
@@ -541,8 +605,15 @@ async def _model_server_status_payload(*, error: str = "", action_state: str = "
     return {"type": "model_server_status", **status, "action_state": str(action_state or "")}
 
 
-def _rebuild_runtime_llms() -> None:
-    """Drop every cached model-bound client, then rebuild the active agent graph."""
+def _rebuild_runtime_llms(*, reload_prompts: bool = False) -> None:
+    """Drop every cached model-bound client, then rebuild the active agent graph.
+
+    ``reload_prompts`` is True only when the model changed: the Agent then re-reads system/<model>.py
+    so the prompt it builds is the file's current text. A budget-only change keeps the prompt."""
+    if reload_prompts:
+        import system as _system_prompts
+        reloaded = _system_prompts.reload_prompts()
+        log.info("system prompts reloaded from disk on model change: %s", ",".join(reloaded) or "-")
     _graph.invalidate_llm_cache()
     _planner.invalidate_llm_cache()
     _summarize_tool.invalidate_llm_cache()
@@ -553,6 +624,7 @@ def _sync_runtime_settings_from_owner_file_if_idle() -> bool:
     """Adopt CLI-written owner settings before the next idle Desktop action."""
     if _busy.locked():
         return False
+    previous_model = get_model()
     if not _config.refresh_runtime_settings_from_file():
         return False
     try:
@@ -561,7 +633,7 @@ def _sync_runtime_settings_from_owner_file_if_idle() -> bool:
             _config.adopt_shared_model(str(status.get("loaded_model") or ""))
     except Exception:
         pass
-    _rebuild_runtime_llms()
+    _rebuild_runtime_llms(reload_prompts=previous_model != get_model())
     log.info(
         "runtime settings synced model=%s budget=%s mode=%s port=%s",
         get_model(), get_thinking_budget(), get_server_mode(), get_server_port(),
@@ -657,6 +729,7 @@ async def _apply_runtime_settings(
 
     control = _get_model_server_control_settings()
     desired_running = control.get("desired_state") == "running"
+    warm: dict | None = None
 
     async with _model_server_action_lock:
         try:
@@ -728,17 +801,25 @@ async def _apply_runtime_settings(
         if any(changed.get(key) for key in (
             "model_changed", "thinking_budget_changed", "server_mode_changed", "server_port_changed",
         )):
-            _rebuild_runtime_llms()
+            _rebuild_runtime_llms(reload_prompts=bool(changed.get("model_changed")))
             log.info(
                 "runtime settings applied model=%s budget=%s mode=%s port=%s",
                 get_model(), get_thinking_budget(), get_server_mode(), get_server_port(),
             )
+            if changed.get("model_changed"):
+                warm = await _prepare_base_prompt_after_switch()
+                log.info("base system prompt after switch: %s", warm)
 
-    return _runtime_settings_payload(
+    payload = _runtime_settings_payload(
         switch_state="ready"
         if any(changed.get(key) for key in ("model_changed", "server_mode_changed", "server_port_changed"))
         else "idle"
     )
+    if changed.get("model_changed"):
+        notice = _model_switch_notice(warm)
+        payload["model_label"] = notice["label"]
+        payload["base_prompt"] = notice["base_prompt"]
+    return payload
 
 
 async def _model_server_watchdog_loop() -> None:

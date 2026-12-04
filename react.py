@@ -19,7 +19,13 @@ from config import CONTEXT_MAX_CHARS
 from llm import build_llm
 from runtime_common import ToolLoopDetected
 from tools import ALL_TOOLS
-from system_prompt import SYSTEM
+from system import system_prompt_for as _system_prompt_for
+
+# Main agent system prompt: one file per model in system/<model>.py. SYSTEM is the default model's
+# prompt for callers/tests that read it; build_react_agent picks the ACTIVE model's prompt unless a
+# caller replaced react.SYSTEM on purpose.
+SYSTEM = _system_prompt_for(None)
+_DEFAULT_SYSTEM = SYSTEM
 
 log = logging.getLogger(__name__)
 
@@ -309,6 +315,16 @@ def _guard_tool_call(request, execute):
 # Main agent system prompt — Thai output, tool guidance, complex-routing, synthesize rules
 # System prompt is the tracked plaintext Python module at the repository root.
 
+
+
+def _active_system_template() -> str:
+    """The active model's system/<model>.py prompt; a deliberate react.SYSTEM override wins."""
+    if SYSTEM is not _DEFAULT_SYSTEM:
+        return SYSTEM
+    import config as _config
+    return _system_prompt_for(_config.get_model())
+
+
 _BUILT_PROMPT: str = ""
 _VISION_PUBLICATION_SUSPENDED = ContextVar(
     "endeavor_vision_publication_suspended", default=False
@@ -451,7 +467,7 @@ def build_react_agent(checkpointer=None, memory: str = "", tools=None, **llm_ove
         )
 
     global _BUILT_PROMPT
-    system = SYSTEM + _DIRECT_VISION_OVERLAY
+    system = _active_system_template() + _DIRECT_VISION_OVERLAY
     base_prompt = (f"## Your memory about this user:\n{memory}\n\n---\n\n" + system + offline_note) if memory else (system + offline_note)
     _BUILT_PROMPT = base_prompt
 

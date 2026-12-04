@@ -28,12 +28,30 @@ function selectValueAfterRefresh(currentValue, authoritativeValue, isFocused, op
   return isFocused && valid.has(current) ? current : authoritative
 }
 
-function runtimeStatusText(error, switchState) {
+function runtimeStatusText(error, switchState, notice) {
   const problem = String(error ?? '').trim()
   const state = String(switchState ?? 'idle')
   if (problem) return `⚠ ${problem}`
   if (state === 'switching') return '⏳ กำลังปรับ Runtime…'
-  if (state === 'ready') return '✓ Runtime พร้อมใช้งาน'
+  if (state === 'ready') {
+    // After a model switch the server reports the model and whether its base system prompt was prepared.
+    const label = String(notice?.label ?? '').trim()
+    const base = notice?.base_prompt
+    if (label && base && typeof base === 'object') {
+      if (base.ready === true) {
+        const tokens = Number(base.prefix_tokens)
+        const size = Number.isFinite(tokens) && tokens > 0 ? ` (${tokens.toLocaleString('en-US')} token)` : ''
+        return `✓ สลับเป็น ${label} แล้ว · เตรียม system prompt ของโมเดลนี้เรียบร้อย${size} พร้อมใช้งาน`
+      }
+      if (base.ready === false) {
+        const why = String(base.reason ?? '').trim()
+        return `⚠ สลับเป็น ${label} แล้ว แต่ยังเตรียม system prompt ไม่สำเร็จ${why ? ` (${why})` : ''} · ใช้งานได้ แต่ข้อความแรกจะช้ากว่าปกติ`
+      }
+      const file = String(base.file ?? '').trim()
+      if (file) return `✓ สลับเป็น ${label} แล้ว · โหลด system prompt ของโมเดลนี้แล้ว (${file})`
+    }
+    return '✓ Runtime พร้อมใช้งาน'
+  }
   return ''
 }
 
