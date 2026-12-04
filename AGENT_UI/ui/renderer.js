@@ -1341,7 +1341,76 @@ function fileIcon(entry) {
   return FILE_ICONS[ext] || '📄'
 }
 
+// A folder that is mostly pictures (or any folder in Preview mode) shows small previews / icons instead of bare names.
+function isImageEntry(entry) {
+  return !!entry && entry.type !== 'dir' && _ATTACH_IMAGE_EXT.has('.' + String(entry.name || '').split('.').pop().toLowerCase())
+}
+
+const FILE_VIEW_MODES = ['auto', 'list', 'preview']
+let fileViewMode = 'auto'  // auto: mostly-pictures folders show previews | list: names only | preview: icon view of every entry
+try { const saved = localStorage.getItem('endeavor-file-view'); if (FILE_VIEW_MODES.includes(saved)) fileViewMode = saved } catch {}
+const lastFileRender = {}  // scope -> last renderFiles arguments, so switching the mode redraws without asking the server
+
+function shouldShowThumbGrid(files, mode = fileViewMode) {
+  const plain = (files || []).filter(f => f.type !== 'dir')
+  const pictures = plain.filter(isImageEntry).length
+  if (mode === 'list') return false
+  if (mode === 'preview') return (files || []).length > 0
+  return plain.length > 0 && pictures * 2 >= plain.length
+}
+
+function setFileViewMode(mode) {
+  if (!FILE_VIEW_MODES.includes(mode)) return
+  fileViewMode = mode
+  try { localStorage.setItem('endeavor-file-view', mode) } catch {}
+  syncFileViewButtons()
+  for (const args of Object.values(lastFileRender)) renderFiles(...args)
+}
+
+function syncFileViewButtons() {
+  document.querySelectorAll('.view-mode-btn').forEach(button => {
+    const on = button.dataset.viewMode === fileViewMode
+    button.classList.toggle('active', on)
+    button.setAttribute('aria-pressed', String(on))
+  })
+}
+
+function buildImageTile(entry, scope) {
+  const tile = document.createElement('div')
+  tile.className = 'file-tile'
+  tile.title = entry.name
+  const frame = document.createElement('div')
+  frame.className = 'file-tile-frame'
+  const isDir = entry.type === 'dir'
+  if (isDir || !isImageEntry(entry)) {
+    frame.textContent = fileIcon(entry)        // folders and non-pictures: their type icon
+  } else {
+    const image = document.createElement('img')
+    image.alt = entry.name
+    image.loading = 'lazy'
+    image.decoding = 'async'
+    image.addEventListener('error', () => { image.remove(); frame.textContent = '🖼' })  // e.g. HEIC the webview cannot draw
+    image.src = localFileUrl(entry.path)
+    frame.appendChild(image)
+  }
+  const name = document.createElement('div')
+  name.className = 'file-tile-name'
+  name.textContent = entry.name
+  const del = document.createElement('button')
+  del.className = 'file-tile-del'
+  del.type = 'button'
+  del.title = 'ลบไฟล์'
+  del.textContent = '🗑'
+  del.addEventListener('click', (e) => { e.stopPropagation(); deleteWorkspaceFile(entry.path, entry.name, scope) })
+  tile.appendChild(frame)
+  tile.appendChild(name)
+  if (!isDir) tile.appendChild(del)          // folders are never deleted from here
+  tile.onclick = () => wsSend({ type: 'open_file', path: entry.path, scope })
+  return tile
+}
+
 function renderFiles(files, currentPath, root, scope = 'workspace') {
+  lastFileRender[scope] = [files, currentPath, root, scope]
   const isFocus = scope === 'focus'
   const list = document.getElementById(isFocus ? 'focus-file-list' : 'file-list')
   list.innerHTML = ''
@@ -1361,7 +1430,15 @@ function renderFiles(files, currentPath, root, scope = 'workspace') {
     list.innerHTML = `<div class="${isFocus ? 'focus-empty' : 'files-empty'}">${isFocus && !root ? 'ยังไม่ได้ตั้ง Active Workspace' : 'โฟลเดอร์ว่างเปล่า'}</div>`
     return
   }
+  const grid = shouldShowThumbGrid(files)
+  list.classList.toggle('thumbs', grid)
+  let tileBox = null
   for (const f of files) {
+    if (grid && (fileViewMode === 'preview' || isImageEntry(f))) {
+      if (!tileBox) { tileBox = document.createElement('div'); tileBox.className = 'file-tiles'; list.appendChild(tileBox) }
+      tileBox.appendChild(buildImageTile(f, scope))
+      continue
+    }
     const el = document.createElement('div')
     el.className = 'file-item'
     const sizeStr = f.type === 'dir' ? '' : fmtSize(f.size)
@@ -2667,6 +2744,8 @@ document.addEventListener('DOMContentLoaded', () => {
   on('#btn-pin', () => handlePinFiles())
   on('#pin-badge-remove', () => clearPinnedFiles())
   on('#file-badge-remove', () => setAttachment(null))
+  document.querySelectorAll('.view-mode-btn').forEach(button => button.addEventListener('click', () => setFileViewMode(button.dataset.viewMode)))
+  syncFileViewButtons()
   on('#files-back', () => navigateUp())
   on('#focus-files-back', () => navigateUp('focus'))
   on('.files-open-btn', () => openWorkspace())

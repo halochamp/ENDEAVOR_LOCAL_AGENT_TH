@@ -372,6 +372,32 @@ body {
 }
 .file-act:hover { opacity: 1; background: var(--bg4); }
 .file-size { color: var(--text-faint); font-size: 10px; font-family: var(--mono); flex-shrink: 0; }
+/* Picture folders / Preview mode: small previews and icons in a grid */
+.file-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; padding: 4px 2px; }
+.file-tile {
+  position: relative; display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 4px; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--bg);
+}
+.file-tile:hover { background: var(--bg3); border-color: var(--accent); }
+.file-tile-frame {
+  height: 70px; display: flex; align-items: center; justify-content: center; overflow: hidden;
+  border-radius: 4px; background: var(--bg3); font-size: 22px;
+}
+.file-tile-frame img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.file-tile-name { font-size: 9px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-tile-del {
+  position: absolute; top: 6px; right: 6px; display: none; padding: 1px 4px; font-size: 10px; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 4px; background: var(--bg2);
+}
+.file-tile:hover .file-tile-del { display: block; }
+.view-mode { display: inline-flex; flex: 0 0 auto; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+.view-mode-btn {
+  background: none; border: none; border-right: 1px solid var(--border); padding: 1px 5px; cursor: pointer;
+  color: var(--text-faint); font: 9px var(--mono);
+}
+.view-mode-btn:last-child { border-right: none; }
+.view-mode-btn:hover { color: var(--text); }
+.view-mode-btn.active { background: var(--accent-tint-strong); color: var(--accent); }
 .files-empty { padding: 10px; font-size: 11px; color: var(--text-faint); text-align: center; }
 .focus-header { gap: 5px; }
 .focus-header .focus-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -866,7 +892,12 @@ body { font-size: 14px; }
     <div id="left-workspace" class="left-view">
       <div class="panel-hdr" style="gap:6px;">
         <span>📁</span>
-        <span id="files-crumb" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">workspace</span>
+        <span id="files-crumb" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">workspace</span>
+        <span class="view-mode" role="group" aria-label="รูปแบบการแสดงไฟล์ (ใช้กับ Workspace และ Active Workspace)">
+          <button type="button" class="view-mode-btn" data-view-mode="auto" title="อัตโนมัติ: โฟลเดอร์ที่ส่วนใหญ่เป็นรูปแสดงเป็นรูปย่อ">Auto</button>
+          <button type="button" class="view-mode-btn" data-view-mode="list" title="แสดงเป็นรายการชื่อไฟล์เสมอ">List</button>
+          <button type="button" class="view-mode-btn" data-view-mode="preview" title="มุมมองไอคอนเสมอ: โฟลเดอร์/ไฟล์เป็นไอคอน รูปภาพเป็นรูปย่อ">Preview</button>
+        </span>
         <button id="files-back"
           style="display:none;background:none;border:1px solid var(--border);border-radius:3px;
                  color:var(--text-faint);font-size:10px;padding:1px 6px;cursor:pointer;">⬆ back</button>

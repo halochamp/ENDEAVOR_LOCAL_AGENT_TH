@@ -31,6 +31,12 @@ cd src-tauri && cargo test        # route allowlist, voice-id check, backoff, UR
 
 ## Rules
 
+- Window and layout contract (2026-12-04): the window opens at half the screen width x 85% height (`default_window_size` in
+  `src-tauri/src/lib.rs`, min 640x500); the header never wraps (short title `ENDEAVOR` below 900 px, then the Internet word,
+  the MLX word and the model chip drop in that order); Workspace files have an Auto / List / Preview switch (saved in
+  `localStorage` `endeavor-file-view`, applies to Workspace and Active Workspace). Tests: `test/header_layout.test.js`,
+  `test/file_thumbnails.test.js`, `cargo test`.
+
 - Keep `window.electronAPI` stable; a method added to `ui/bridge.js` needs its command in `src-tauri/src/commands.rs` and
   `lib.rs` (a test fails otherwise).
 - The page gets no plugin permissions (`capabilities/default.json`: `core:default` only). New file/process powers are new
