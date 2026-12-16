@@ -2,7 +2,9 @@
 """Agent TH-owned mlx_vlm launcher.
 
 The wrapper gives the standalone server a deterministic process identity and
-pins every request to the model selected by Agent TH. Other local clients may
+pins every request to the model selected by Agent TH. Every launch serves one
+model slot from ``model_slots.json`` (``--slot``; a plain ``--model`` launch
+serves that model's AR slot); ``vlm_slot_launch.py`` applies the slot. Other local clients may
 share that already-loaded model, but they cannot use request.model to evict or
 replace it.
 """
@@ -84,48 +86,70 @@ def _install_owner_model_gate(owner_model: str) -> None:
     server_package.get_cached_model = guarded_get_cached_model
 
 
-def main() -> None:
-    _require_supported_mlx_vlm()
-    # Conversation-derived APC snapshots stay in memory: switch the SSD tier off and
-    # delete what earlier processes left, before mlx_vlm reads its APC settings.
-    from scripts import apc_disk_policy
-    apc_disk_policy.apply()
-    owner_model = _option_value(sys.argv, "--model")
-    _install_owner_model_gate(owner_model)
+def _apply_apc_patches(policy: str | None, target_snapshot: Path, apc_enabled: bool) -> None:
+    """Agent TH's fail-closed APC seams: request salt, chat-template policy, self-check."""
+    if not apc_enabled:
+        return
+    # Native APC is capability-driven rather than repo-ID-driven. Future
+    # models inherit this path by declaring a validated registry contract.
     try:
-        apc_contract = get_native_apc_contract(owner_model)
-    except ModelRegistryError as exc:
-        raise RuntimeError(
-            "owner model has no declarative runtime contract in model_registry.json"
-        ) from exc
+        from scripts.apc_extra_hash_patch import apply as _apply_apc_patch
+    except Exception as exc:
+        raise RuntimeError("APC request-policy/salt seam is unavailable") from exc
+    if not _apply_apc_patch():
+        raise RuntimeError("APC request-policy/salt seam could not be installed")
 
-    if apc_contract.enabled:
-        # Native APC is capability-driven rather than repo-ID-driven. Future
-        # models inherit this path by declaring a validated registry contract.
-        try:
-            from scripts.apc_extra_hash_patch import apply as _apply_apc_patch
-        except Exception as exc:
-            raise RuntimeError("APC request-policy/salt seam is unavailable") from exc
-        if not _apply_apc_patch():
-            raise RuntimeError("APC request-policy/salt seam could not be installed")
-
+    if policy:
         from scripts.apc_tool_call_template_patch import apply_policy
-        if not apply_policy(apc_contract.template_policy):
-            raise RuntimeError(
-                "APC template policy could not be installed: "
-                f"{apc_contract.template_policy!r}"
-            )
+        if not apply_policy(policy, target_snapshot):
+            raise RuntimeError(f"APC template policy could not be installed: {policy!r}")
 
+    try:
+        from scripts.apc_self_check_patch import apply as _apply_apc_self_check
+    except Exception as exc:
+        raise RuntimeError("APC self-check compatibility seam is unavailable") from exc
+    if not _apply_apc_self_check():
+        raise RuntimeError("APC self-check compatibility seam could not be installed")
+
+
+def _with_slot(argv: list[str]) -> list[str]:
+    """A launch without ``--slot`` serves the model's plain (AR) slot from model_slots.json."""
+    if _option_value(argv, "--slot"):
+        return argv
+    import model_slots
+
+    owner_model = _option_value(argv, "--model")
+    try:
+        slot = model_slots.get_slot_for_model(owner_model)
+    except model_slots.ModelSlotError as exc:
+        raise RuntimeError(f"owner model has no slot in model_slots.json: {owner_model!r}") from exc
+    return [*argv, "--slot", slot.slot_id, "--slot-digest", slot.digest]
+
+
+def main() -> None:
+    from scripts import vlm_slot_launch
+
+    vlm_slot_launch.raise_open_file_limit()
+    _require_supported_mlx_vlm()
+    argv = _with_slot(list(sys.argv))
+    owner_model = _option_value(argv, "--model")
+    if owner_model:
+        # The slot carries this launch's APC settings; the registry still has to list the model.
         try:
-            from scripts.apc_self_check_patch import apply as _apply_apc_self_check
-        except Exception as exc:
-            raise RuntimeError("APC self-check compatibility seam is unavailable") from exc
-        if not _apply_apc_self_check():
-            raise RuntimeError("APC self-check compatibility seam could not be installed")
-
-    from mlx_vlm.server import main as server_main
-
-    server_main()
+            get_native_apc_contract(owner_model)
+        except ModelRegistryError as exc:
+            raise RuntimeError(
+                "owner model has no declarative runtime contract in model_registry.json"
+            ) from exc
+    try:
+        vlm_slot_launch.launch(
+            argv,
+            apply_apc_patches=_apply_apc_patches,
+            install_owner_model_gate=_install_owner_model_gate,
+        )
+    except vlm_slot_launch.SpeculativeConfigError as exc:
+        print(f"endeavor_speculative: STARTUP ERROR: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":

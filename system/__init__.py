@@ -21,14 +21,13 @@ from importlib import import_module
 log = logging.getLogger(__name__)
 
 MODEL_PROMPT_MODULES = {
-    "mlx-community/Qwen3.5-9B-4bit": "qwen35_9b",
-    "mlx-community/Qwen3.5-2B-OptiQ-4bit": "qwen35_2b",
-    "Qwen/Qwen3-14B-MLX-4bit": "qwen3_14b",
+    "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4": "qwen35_9b_uncensored",
     "mlx-community/Qwen3.8-27B-4bit": "qwen38_27b",
-    "unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit": "qwen36_35b",
+    "froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit": "qwen36_35b_heretic",
+    "mlx-community/Qwen4-35B-A3B-4bit": "qwen4_35b",
 }
-# model_slots.json's default slot (qwen35-9b-ar).
-DEFAULT_MODULE = "qwen35_9b"
+# model_slots.json's default slot (qwen35-9b-uncensored-ar).
+DEFAULT_MODULE = "qwen35_9b_uncensored"
 
 
 def module_name_for(model: str | None) -> str:

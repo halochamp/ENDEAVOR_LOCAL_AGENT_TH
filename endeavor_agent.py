@@ -546,8 +546,9 @@ def _confirm_high_quality_model_on_low_ram(model: str) -> bool:
         return True
     ram_bytes = config.physical_memory_bytes()
     ram_gb = max(1, round(ram_bytes / (1024 ** 3))) if ram_bytes else 0
-    floor_gib = config.get_model_spec(model).ram_warning_below_gib or 0
-    label = config.MODEL_LABELS.get(model, model)
+    repo, _slot_id = config.resolve_model_choice(model)
+    floor_gib = config.get_model_spec(repo).ram_warning_below_gib or 0
+    label = config.get_model_label(model)
     shown = f"ประมาณ {ram_gb}GB" if ram_gb else f"ต่ำกว่า {floor_gib}GB"
     print(f" {C_WARN}⚠ เครื่องนี้มี RAM {shown}; {label} เป็นโมเดลขนาดใหญ่{R}")
     print(f" {C_WARN}  การดาวน์โหลด/โหลดอาจใช้พื้นที่และ swap สูง แต่ยังเลือกใช้ได้{R}")
@@ -947,7 +948,7 @@ def main() -> None:
                             print(f" {C_WARN}⚠ Model ถูกล็อกโดย shared server หรือ environment override{R}\n")
                             continue
                         options = settings.get("model_options", [])
-                        print_runtime_choices("Model", options, settings.get("model"))
+                        print_runtime_choices("Model", options, settings.get("selected") or settings.get("model"))
                         raw = (prompt_user() or "").strip().lower()
                         if raw in ("b", "back", "/exit"):
                             continue

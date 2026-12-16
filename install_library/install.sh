@@ -16,8 +16,8 @@ set -euo pipefail
 
 ENV_NAME="mlx"
 PY_VERSION="3.11"
-DEFAULT_MODEL="mlx-community/Qwen3.5-9B-4bit"
-HIGH_QUALITY_MODEL="unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit"
+DEFAULT_MODEL="TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4"
+HIGH_QUALITY_MODEL="froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit"
 LOW_RAM_WARNING_BYTES=$((24 * 1024 * 1024 * 1024))
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJ_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -39,7 +39,7 @@ echo "macOS Apple Silicon — OK"
 RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || true)"
 if [[ "$RAM_BYTES" =~ ^[0-9]+$ ]] && (( RAM_BYTES < LOW_RAM_WARNING_BYTES )); then
     RAM_GB=$((RAM_BYTES / 1024 / 1024 / 1024))
-    echo "[warn] เครื่องนี้มี RAM ประมาณ ${RAM_GB}GB — default คือ ${DEFAULT_MODEL} (VLM ใช้ได้บนเครื่อง 16GB)"
+    echo "[warn] เครื่องนี้มี RAM ประมาณ ${RAM_GB}GB — default คือ ${DEFAULT_MODEL} (ใช้ได้บนเครื่อง 16GB)"
     echo "       หากเลือก ${HIGH_QUALITY_MODEL} ภายหลัง ระบบจะเตือนก่อน download/load แต่ผู้ใช้ยังยืนยันทำต่อได้"
 fi
 
@@ -185,7 +185,10 @@ cat <<EOF
      ทั้ง CLI และ Desktop app ใช้ Model/Think Budget config กลางเดียวกัน
      ที่ workspace/runtime_settings.json (override ได้ด้วย V2_RUNTIME_SETTINGS_PATH)
 
-  หมายเหตุ: default คือ Qwen3.5-9B-4bit (VLM ใช้ได้บนเครื่อง 16GB)
-  เลือก Qwen3-14B (text-only) หรือ Qwen3.8-27B ได้จาก Model settings
-  Qwen3.6-35B เป็นตัวเลือกคุณภาพสูง; ถ้า RAM <24GB ระบบจะเตือนก่อน download/load แต่ผู้ใช้ยังยืนยันทำต่อได้
+  หมายเหตุ: default คือ Qwen3.5-9B Uncensored (ใช้ได้บนเครื่อง 16GB)
+  เลือก Qwen3.8-27B ได้จาก Model settings
+  Qwen3.6-35B Heretic และ Qwen4-35B เป็นตัวเลือกคุณภาพสูง; slot AR บน RAM <24GB จะเตือนก่อน download/load
+  หรือเลือก slot SSD Stream ที่อ่าน expert จาก SSD แทน
+  Qwen4-35B ต้องมี conda env แยกชื่อ mlx_vlm084 ที่ติดตั้ง mlx-vlm==0.8.4
+  (หรือตั้ง V2_MLX_VLM084_SERVER_PYTHON) — install.sh ไม่ได้สร้าง env นี้ให้
 EOF

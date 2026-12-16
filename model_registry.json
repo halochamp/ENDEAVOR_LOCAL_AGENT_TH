@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "default_model": "mlx-community/Qwen3.5-9B-4bit",
+  "default_model": "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4",
   "models": [
     {
-      "repo_id": "mlx-community/Qwen3.5-9B-4bit",
-      "label": "Qwen3.5 9B · AR",
+      "repo_id": "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4",
+      "label": "Qwen3.5 9B Uncensored · AR",
       "role": "default",
       "selectable": true,
       "ram_warning_below_gib": null,
@@ -12,30 +12,6 @@
         "enabled": true,
         "exact_cache_entries": 2,
         "template_policy": "qwen35_tool_call"
-      }
-    },
-    {
-      "repo_id": "mlx-community/Qwen3.5-2B-OptiQ-4bit",
-      "label": "Qwen3.5 2B · AR",
-      "role": "light",
-      "selectable": true,
-      "ram_warning_below_gib": null,
-      "native_apc": {
-        "enabled": true,
-        "exact_cache_entries": 2,
-        "template_policy": "qwen35_tool_call"
-      }
-    },
-    {
-      "repo_id": "Qwen/Qwen3-14B-MLX-4bit",
-      "label": "Qwen3 14B · AR",
-      "role": "text",
-      "selectable": true,
-      "ram_warning_below_gib": null,
-      "native_apc": {
-        "enabled": true,
-        "exact_cache_entries": 2,
-        "template_policy": "qwen3_tool_call"
       }
     },
     {
@@ -52,15 +28,27 @@
       }
     },
     {
-      "repo_id": "unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit",
-      "label": "Qwen3.6 35B · VLM",
+      "repo_id": "froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit",
+      "label": "Qwen3.6 35B Uncensored · VLM",
       "role": "high_quality",
       "selectable": true,
       "ram_warning_below_gib": 24,
       "native_apc": {
         "enabled": true,
         "exact_cache_entries": 2,
-        "template_policy": "qwen36_tool_call"
+        "template_policy": "qwen36_heretic_tool_call"
+      }
+    },
+    {
+      "repo_id": "mlx-community/Qwen4-35B-A3B-4bit",
+      "label": "Qwen4 35B · VLM",
+      "role": "next_generation",
+      "selectable": true,
+      "ram_warning_below_gib": 24,
+      "native_apc": {
+        "enabled": true,
+        "exact_cache_entries": 2,
+        "template_policy": "qwen4_native"
       }
     }
   ]

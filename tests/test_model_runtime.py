@@ -70,11 +70,15 @@ class ModelRuntimeOwnershipTests(unittest.TestCase):
         self.assertNotIn("dflash_thinking_budget_patch", launcher_source)
         self.assertNotIn("_apply_dflash_budget", launcher_source)
 
+    def _slot_launch_body(self) -> str:
+        source = (Path(runtime._LAUNCHER).parent / "vlm_slot_launch.py").read_text(encoding="utf-8")
+        return source[source.index("def launch("):]
+
     def test_owned_launcher_installs_registry_driven_apc_at_owner_boundary(self) -> None:
         source = Path(runtime._LAUNCHER).read_text(encoding="utf-8")
         self.assertIn("get_native_apc_contract(owner_model)", source)
         self.assertIn("apc_tool_call_template_patch", source)
-        self.assertIn("apply_policy(apc_contract.template_policy)", source)
+        self.assertIn("apply_policy(policy, target_snapshot)", source)
         for model in config.MODEL_CHOICES:
             self.assertNotIn(f'owner_model == {model!r}', source)
 
@@ -82,9 +86,10 @@ class ModelRuntimeOwnershipTests(unittest.TestCase):
         source = Path(runtime._LAUNCHER).read_text(encoding="utf-8")
         self.assertIn("apc_self_check_patch", source)
         self.assertIn("APC self-check compatibility seam", source)
+        body = self._slot_launch_body()
         self.assertLess(
-            source.index("apc_self_check_patch"),
-            source.index("from mlx_vlm.server import main"),
+            body.index("apply_apc_patches(config.template_policy"),
+            body.index("from mlx_vlm.server import main"),
         )
 
     def test_launcher_requires_mlx_vlm_0_7_10_or_newer(self) -> None:
@@ -106,7 +111,7 @@ class ModelRuntimeOwnershipTests(unittest.TestCase):
         main_body = source[source.index("def main()"):]
         self.assertLess(
             main_body.index("_require_supported_mlx_vlm()"),
-            main_body.index("_install_owner_model_gate(owner_model)"),
+            main_body.index("vlm_slot_launch.launch("),
         )
 
     def test_server_python_defaults_to_the_agent_interpreter(self) -> None:
@@ -152,13 +157,10 @@ class ModelRuntimeOwnershipTests(unittest.TestCase):
                 self.assertEqual(env["APC_DISK_ENABLED"], "0")
 
     def test_launcher_applies_the_disk_policy_before_the_server_is_imported(self) -> None:
-        source = Path(runtime._LAUNCHER).read_text(encoding="utf-8")
-        main_body = source[source.index("def main()"):]
-        self.assertIn("apc_disk_policy", main_body)
-        self.assertLess(
-            main_body.index("apc_disk_policy"),
-            main_body.index("_install_owner_model_gate(owner_model)"),
-        )
+        body = self._slot_launch_body()
+        self.assertIn("apc_disk_policy.apply()", body)
+        self.assertLess(body.index("apc_disk_policy.apply()"), body.index("install_owner_model_gate(owner_model)"))
+        self.assertLess(body.index("apc_disk_policy.apply()"), body.index("from mlx_vlm.server import main"))
 
     def test_apc_memory_cap_comes_only_from_the_model_contract(self) -> None:
         with mock.patch.dict(runtime.os.environ, {"APC_MEMORY_MAX_GB": "99"}, clear=False):
@@ -201,7 +203,7 @@ class ModelRuntimeOwnershipTests(unittest.TestCase):
     def test_shared_status_names_an_unsupported_server_model(self) -> None:
         config._current_server_mode = "shared_max"
         before = config.get_model()
-        other = "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4"
+        other = "mlx-community/Qwen3.5-9B-4bit"
         self.assertNotIn(other, config.MODEL_CHOICES)
         max_cmd = (
             "/opt/python /tmp/ENDEAVOR_LOCAL_AGENT_MAX_VLM/scripts/"
@@ -218,12 +220,12 @@ class ModelRuntimeOwnershipTests(unittest.TestCase):
         self.assertTrue(status["unsupported_model"])
         self.assertEqual(status["loaded_model"], other)
         self.assertIn("ที่ TH ไม่รองรับ", status["error"])
-        self.assertIn("Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4", status["error"])
+        self.assertIn("Qwen3.5-9B-4bit", status["error"])
         self.assertEqual(config.get_model(), before)  # never silently adopted
 
-    def test_shared_status_accepts_lightweight_2b_when_max_owns_it(self) -> None:
+    def test_shared_status_accepts_qwen4_when_max_owns_it(self) -> None:
         config._current_server_mode = "shared_max"
-        max_model = config.LIGHT_VLM_MODEL
+        max_model = config.NEXT_GENERATION_MODEL
         max_cmd = (
             "/opt/python /tmp/ENDEAVOR_LOCAL_AGENT_MAX_VLM/scripts/"
             f"run_vlm_server_patched.py --model {max_model} --port 8085"

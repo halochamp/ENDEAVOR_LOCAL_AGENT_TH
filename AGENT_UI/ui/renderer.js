@@ -39,7 +39,7 @@ let currentToolName = ''
 let pendingTurnQuery = ''
 let waitingSummaryTimer = null
 let runtimeSettings = {
-  model: '', thinking_budget: 1024, server_mode: 'standalone', server_port: 8085,
+  model: '', selected: '', thinking_budget: 1024, server_mode: 'standalone', server_port: 8085,
   shared_server: false, model_locked: false, runtime_locked: false,
   switching: false, switch_state: 'idle', error: '',
   model_options: [], thinking_options: [], server_mode_options: [],
@@ -2371,6 +2371,8 @@ function applyRuntimeSettings(ev) {
   runtimeSettings = {
     ...runtimeSettings,
     model: String(ev.model || runtimeSettings.model || ''),
+    // The menu value: a model slot id (model_slots.json) when the agent reports one, else the model repo.
+    selected: String(ev.selected || ev.slot_id || ev.model || runtimeSettings.selected || runtimeSettings.model || ''),
     thinking_budget: Number(ev.thinking_budget || runtimeSettings.thinking_budget || 1024),
     server_mode: String(ev.server_mode || runtimeSettings.server_mode || 'standalone'),
     server_port: Number(ev.server_port || runtimeSettings.server_port || 8085),
@@ -2436,7 +2438,8 @@ function applyRuntimeSettings(ev) {
     const focused = document.activeElement === model
     const downloaded = window.ThModels && window.ThModels.downloadedIds()
     const shownModels = downloaded
-      ? runtimeSettings.model_options.filter(opt => downloaded.has(String(opt.value || '')) || String(opt.value || '') === String(runtimeSettings.model || ''))
+      ? runtimeSettings.model_options.filter(opt => downloaded.has(String(opt.model || opt.value || ''))
+          || String(opt.value || '') === String(runtimeSettings.selected || ''))
       : runtimeSettings.model_options
     const optionValues = shownModels.map(opt => String(opt.value || ''))
     model.replaceChildren(...shownModels.map(opt => {
@@ -2446,8 +2449,8 @@ function applyRuntimeSettings(ev) {
       return item
     }))
     model.value = preservePendingSelection
-      ? selectValueAfterRefresh(currentValue, runtimeSettings.model, focused, optionValues)
-      : runtimeSettings.model
+      ? selectValueAfterRefresh(currentValue, runtimeSettings.selected, focused, optionValues)
+      : runtimeSettings.selected
   }
   if (think && runtimeSettings.thinking_options.length) {
     const currentValue = think.value
@@ -2521,7 +2524,7 @@ function saveRuntimeSettings() {
       status.textContent = mode.value === 'shared_max'
         ? `⏳ กำลังเชื่อม External server :${nextPort}…`
         : `⏳ กำลังกลับเป็น Standalone :${nextPort}…`
-    } else if (model.value !== runtimeSettings.model) {
+    } else if (model.value !== runtimeSettings.selected) {
       status.textContent = '⏳ กำลังสลับโมเดล…'
     } else if (nextPort !== runtimeSettings.server_port) {
       status.textContent = `⏳ กำลังเปลี่ยน Model Server port เป็น :${nextPort}…`

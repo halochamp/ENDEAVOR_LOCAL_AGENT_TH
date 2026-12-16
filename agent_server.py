@@ -489,7 +489,7 @@ def _model_switch_notice(warm: dict | None = None) -> dict:
     """What the user is told after a model switch: the model, the system prompt file it uses, and whether
     that base prompt was really prepared (``warm`` = the result of the warm that just ran, if any)."""
     model = get_model()
-    label = _config.MODEL_LABELS.get(model, model)
+    label = _config.get_model_label()
     try:
         import system as _system_prompts
         prompt = _system_prompts.prompt_info_for(model)
@@ -705,11 +705,15 @@ async def _apply_runtime_settings(
         return _runtime_settings_payload(error="invalid runtime settings")
 
     old = get_runtime_settings()
-    old_model = str(old.get("model") or get_model())
+    # A slot id when one is known, so a rollback restores AR vs SSD Stream too.
+    old_model = str(old.get("slot_id") or old.get("model") or get_model())
+    old_shared_model = str(old.get("model") or get_model())
     old_budget = int(old.get("thinking_budget") or get_thinking_budget())
     old_mode = str(old.get("server_mode") or get_server_mode())
     old_port = int(old.get("server_port") or get_server_port())
-    old_standalone_model = str(old.get("standalone_model") or _config.DEFAULT_MODEL)
+    old_standalone_model = str(
+        old.get("standalone_slot_id") or old.get("standalone_model") or _config.DEFAULT_SLOT_ID
+    )
     if requested_mode == "standalone" and old_mode == "shared_max":
         requested_model = old_standalone_model
 
@@ -720,11 +724,12 @@ async def _apply_runtime_settings(
     ):
         ram_bytes = _config.physical_memory_bytes()
         ram_gb = max(1, round(ram_bytes / (1024 ** 3))) if ram_bytes else 0
+        requested_repo, _requested_slot = _config.resolve_model_choice(requested_model)
         return _runtime_settings_payload(
             confirmation_required=True,
             ram_gb=ram_gb,
-            model_label=_config.MODEL_LABELS.get(requested_model, requested_model),
-            warning_gib=_config.get_model_spec(requested_model).ram_warning_below_gib or 0,
+            model_label=_config.get_model_label(requested_model),
+            warning_gib=_config.get_model_spec(requested_repo).ram_warning_below_gib or 0,
         )
 
     control = _get_model_server_control_settings()
@@ -785,7 +790,7 @@ async def _apply_runtime_settings(
                     server_port=old_port,
                 )
                 if old_mode == "shared_max":
-                    _config.adopt_shared_model(old_model)
+                    _config.adopt_shared_model(old_shared_model)
                 elif desired_running:
                     await asyncio.to_thread(
                         _start_owner_model_server,
