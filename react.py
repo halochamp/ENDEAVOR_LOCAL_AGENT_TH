@@ -366,6 +366,42 @@ def get_system_prompt() -> str:
     return _BUILT_PROMPT
 
 
+# Set by build_react_agent so recovery helpers can rebuild the live request
+# boundary (same system text, same ctx note/vision render, same tool schemas)
+# instead of approximating it. A matching prefix is what lets the local server's
+# prompt cache reuse the expensive main-request prefill.
+_ACTIVE_PROMPT_RENDERER = None
+_ACTIVE_TOOLS: list = []
+_ACTIVE_THINKING: bool = True
+
+
+def active_static_thinking() -> bool:
+    """The ``enable_thinking`` value the live ReAct client sends (True when unknown).
+
+    Some chat templates render thinking state inside the system block, so a
+    helper that flips it shares no cached prefix with the main agent.
+    """
+    return bool(_ACTIVE_THINKING)
+
+
+def active_tools() -> list:
+    """The exact toolset bound to the live ReAct client (schemas are part of the prefix)."""
+    return list(_ACTIVE_TOOLS)
+
+
+def render_active_prompt(messages: list) -> list:
+    """Render messages through the exact live ReAct prompt boundary.
+
+    Recovery paths must reuse this instead of rebuilding system + history
+    themselves, so the token prefix matches the main request.
+    """
+    renderer = _ACTIVE_PROMPT_RENDERER
+    if renderer is not None:
+        return renderer({"messages": list(messages)})
+    from langchain_core.messages import SystemMessage
+    return [SystemMessage(content=_BUILT_PROMPT)] + list(messages)
+
+
 def _make_ctx_note() -> str:
     chars = ctx_stats["chars"]
     max_c = ctx_stats["max_chars"]
@@ -466,7 +502,7 @@ def build_react_agent(checkpointer=None, memory: str = "", tools=None, **llm_ove
             "\n- Never fabricate or guess data that requires internet access"
         )
 
-    global _BUILT_PROMPT
+    global _BUILT_PROMPT, _ACTIVE_PROMPT_RENDERER, _ACTIVE_TOOLS, _ACTIVE_THINKING
     system = _active_system_template() + _DIRECT_VISION_OVERLAY
     base_prompt = (f"## Your memory about this user:\n{memory}\n\n---\n\n" + system + offline_note) if memory else (system + offline_note)
     _BUILT_PROMPT = base_prompt
@@ -488,6 +524,10 @@ def build_react_agent(checkpointer=None, memory: str = "", tools=None, **llm_ove
                 msgs[i] = HumanMessage(content=new_content, id=getattr(m, "id", None))
                 break
         return [_SM(content=base_prompt)] + msgs
+
+    _ACTIVE_PROMPT_RENDERER = dynamic_prompt
+    _ACTIVE_TOOLS = list(active_tools)
+    _ACTIVE_THINKING = (getattr(llm, "extra_body", None) or {}).get("enable_thinking", True) is not False
 
     tool_node = ToolNode(active_tools, wrap_tool_call=_guard_tool_call)
     return create_react_agent(llm, tool_node, prompt=dynamic_prompt, checkpointer=checkpointer)
