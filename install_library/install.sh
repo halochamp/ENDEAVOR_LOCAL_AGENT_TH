@@ -15,6 +15,7 @@
 set -euo pipefail
 
 ENV_NAME="mlx"
+QWEN4_ENV_NAME="mlx_vlm084"
 PY_VERSION="3.11"
 DEFAULT_MODEL="TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4"
 HIGH_QUALITY_MODEL="froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit"
@@ -91,6 +92,23 @@ echo ""
 echo "=== [3/6] ติดตั้ง Python packages ==="
 python -m pip install --upgrade pip
 python -m pip install --require-hashes -r "$SCRIPT_DIR/requirements.txt"
+
+echo ""
+echo "=== [3b/6] เตรียม conda env '${QWEN4_ENV_NAME}' (mlx-vlm==0.8.4 สำหรับ Qwen4-35B) ==="
+if conda env list | grep -qE "^[[:space:]]*${QWEN4_ENV_NAME}[[:space:]]"; then
+    echo "env '${QWEN4_ENV_NAME}' มีอยู่แล้ว — ตรวจ mlx-vlm==0.8.4…"
+else
+    echo "สร้าง conda env '${QWEN4_ENV_NAME}' (Python ${PY_VERSION})…"
+    conda create -y -n "$QWEN4_ENV_NAME" python="$PY_VERSION"
+fi
+QWEN4_PY="$(conda run -n "$QWEN4_ENV_NAME" which python 2>/dev/null || true)"
+if [[ -n "$QWEN4_PY" ]] && "$QWEN4_PY" -c "import importlib.metadata as m; assert m.version('mlx-vlm') == '0.8.4'" 2>/dev/null; then
+    echo "${QWEN4_ENV_NAME}: mlx-vlm==0.8.4 พร้อมใช้งาน ✅"
+else
+    echo "ติดตั้ง mlx-vlm==0.8.4 ใน env '${QWEN4_ENV_NAME}'…"
+    conda run -n "$QWEN4_ENV_NAME" python -m pip install --upgrade pip
+    conda run -n "$QWEN4_ENV_NAME" python -m pip install "mlx-vlm==0.8.4"
+fi
 
 echo ""
 echo "=== [4/6] ตรวจและติดตั้ง Thai font สำหรับกราฟ ==="
@@ -189,6 +207,6 @@ cat <<EOF
   เลือก Qwen3.8-27B ได้จาก Model settings
   Qwen3.6-35B Heretic และ Qwen4-35B เป็นตัวเลือกคุณภาพสูง; slot AR บน RAM <24GB จะเตือนก่อน download/load
   หรือเลือก slot SSD Stream ที่อ่าน expert จาก SSD แทน
-  Qwen4-35B ต้องมี conda env แยกชื่อ mlx_vlm084 ที่ติดตั้ง mlx-vlm==0.8.4
-  (หรือตั้ง V2_MLX_VLM084_SERVER_PYTHON) — install.sh ไม่ได้สร้าง env นี้ให้
+  Qwen4-35B ใช้ conda env '${QWEN4_ENV_NAME}' (mlx-vlm==0.8.4) ที่ติดตั้งให้แล้ว
+  (หรือ override พาธ Python ด้วย V2_MLX_VLM084_SERVER_PYTHON ใน .env)
 EOF

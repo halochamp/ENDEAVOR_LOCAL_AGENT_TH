@@ -959,6 +959,7 @@ def launch(argv: list[str], *, apply_apc_patches, install_owner_model_gate) -> N
         server_argv = _strip_options(server_argv, {"--prefill-step-size"}) + [
             "--prefill-step-size", str(config.prefill_step_size)]
     argv[:] = [argv[0], *server_argv]
+    sys.argv[:] = argv
     apply_environment(config)
     if config.block_unused_libs:
         block_unused_libs()   # before mlx_vlm (and transformers) are imported
