@@ -216,12 +216,22 @@ class VisionFallbackChatOpenAI(ChatOpenAI):
                 yield chunk
             return
 
-def build_llm(*, apc_cache: bool = True, **overrides) -> ChatOpenAI:
+def build_llm(
+    *,
+    apc_cache: bool = True,
+    thinking_budget_override: int | None = None,
+    **overrides,
+) -> ChatOpenAI:
     """สร้าง ChatOpenAI client สำหรับ mlx_vlm.server (OpenAI-compatible).
 
     overrides: override param ใดก็ได้ (เช่น temperature, extra_body สำหรับ thinking)
     extra_body ถูก merge กับ _DEFAULT_EXTRA_BODY เพื่อไม่ให้ caller ที่ override
     แค่ enable_thinking ทำ repetition_penalty หายไป
+
+    ``thinking_budget_override`` is a helper-only exception for a bounded
+    auxiliary role (empty-answer recovery) whose reasoning budget must stay
+    independent of the Settings-selected primary budget. Ordinary callers leave
+    it unset.
     """
     vision_fallback = overrides.pop("vision_fallback", True)
     caller_headers = dict(overrides.pop("default_headers", {}) or {})
@@ -246,12 +256,21 @@ def build_llm(*, apc_cache: bool = True, **overrides) -> ChatOpenAI:
     requested_max_tokens = params.get("max_tokens")
     if requested_max_tokens is not None:
         extra_body["max_tokens"] = requested_max_tokens
+    if thinking_budget_override is not None:
+        thinking_budget_override = int(thinking_budget_override)
+        if thinking_budget_override <= 0:
+            raise ValueError("thinking_budget_override must be > 0")
     if extra_body.get("enable_thinking") is False:
         extra_body.pop("thinking_budget", None)
     else:
         # The Settings tab owns the numeric budget for every thinking-enabled
-        # TH client. Callers may disable thinking, but cannot silently override it.
-        extra_body["thinking_budget"] = get_thinking_budget()
+        # TH client. Callers may disable thinking; only a bounded helper may opt
+        # into a fixed budget through the named argument above.
+        extra_body["thinking_budget"] = (
+            thinking_budget_override
+            if thinking_budget_override is not None
+            else get_thinking_budget()
+        )
     params["extra_body"] = extra_body
     caller_headers["X-APC-Tenant"] = APC_TENANT if apc_cache else APC_BACKGROUND_TENANT
     params["default_headers"] = caller_headers

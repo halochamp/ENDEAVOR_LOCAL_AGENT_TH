@@ -1,4 +1,4 @@
-"""Main system prompt for Qwen3.5 2B (mlx-community/Qwen3.5-2B-OptiQ-4bit).
+"""Main system prompt for Qwen4 35B (mlx-community/Qwen4-35B-A3B-4bit).
 
 Started as a byte-identical copy of the shared TH prompt; tune this file for this model only.
 See system/__init__.py for how the active model's file is chosen.

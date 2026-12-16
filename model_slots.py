@@ -1,14 +1,17 @@
 """Typed, fail-closed model-slot registry (forked from Agent MAX VLM).
 
-Agent TH ships native-AR slots only: model_slots.json lists no DFlash / MTP accelerator slot, so none of the draft code below is
-reached here. It is kept as is so the two registries stay mergeable; a slot pins the exact Hugging Face commit (`revision`) and
-`preflight_slot` proves that commit is fully downloaded before the Model page calls it installed.
+A slot pins the exact Hugging Face commit (`revision`) of one model and says how it is served: native AR, a DFlash2
+drafter, or SSD expert streaming (``runtime.expert_streaming``). Agent TH selects a slot, and
+``scripts/run_mlx_server_owned.py --slot`` turns that slot into the server's settings. `preflight_slot` proves the pinned
+commit is fully downloaded before the Model page calls it installed. The MTP code below is kept so the two registries stay
+mergeable; model_slots.json lists no MTP slot.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,13 +32,27 @@ _MTP_ADAPTER = "mlx_vlm_mtp"
 _MTP_BACKEND = "mtp"
 _MTP_DISPLAY_NAME = "MTP"
 _ACCELERATION_MODES = frozenset({"off", "dflash", "mtp"})
+# Server stack. ``mlx_vlm`` is the patched ``mlx_vlm.server`` and the only engine.
+DEFAULT_SERVER_ENGINE = "mlx_vlm"
+SERVER_ENGINES = frozenset({DEFAULT_SERVER_ENGINE})
+# Python envs the model servers run in (name -> interpreter lives in config.server_env_python). A slot picks its own
+# with runtime.server_env (Qwen4 needs mlx-vlm 0.8.4, so it runs in ``mlx_vlm084``); without it the engine's default
+# env is used.
+DEFAULT_ENV_FOR_ENGINE = {DEFAULT_SERVER_ENGINE: "mlx_vlm07"}
+_ENV_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+# Agent MAX VLM keys that Agent TH does not serve. GPU expert resolve (and the read-ahead that only works with it) was
+# left out of Agent TH's SSD stream on purpose; the base-prefix pinning keys belong to MAX's base-prefix cache.
+_UNSUPPORTED_RUNTIME_KEYS = (
+    "expert_gpu_resolve", "expert_prefetch",
+    "apc_pin_base_prefix", "apc_base_prefix_disk", "apc_base_prefix_share", "base_prefix_max_seconds",
+)
 _NATIVE_APC_TEMPLATE_POLICIES = frozenset({
-    "qwen36_tool_call",
     "qwen36_heretic_tool_call",
     "qwen35_tool_call",
     "qwen3_tool_call",
     "native_preserve",
     "qwen38_dflash2_tool_choice",
+    "qwen4_native",
 })
 
 
@@ -73,6 +90,21 @@ class ModelSlot:
     @property
     def model(self) -> str:
         return self.target.repo_id
+
+    @property
+    def server_engine(self) -> str:
+        """Which model-server stack serves this slot (``mlx_vlm`` unless the slot says otherwise)."""
+        return str(self.runtime.get("server_engine") or DEFAULT_SERVER_ENGINE)
+
+    @property
+    def server_env(self) -> str:
+        """Name of the python env this slot's server runs in (see ``DEFAULT_ENV_FOR_ENGINE``)."""
+        return str(self.runtime.get("server_env") or DEFAULT_ENV_FOR_ENGINE[self.server_engine])
+
+    @property
+    def expert_streaming(self) -> bool:
+        """True for an SSD Stream slot: MoE experts are read from SSD instead of being held in RAM."""
+        return self.runtime.get("expert_streaming") is True
 
     @property
     def dflash_backend(self) -> str | None:
@@ -212,9 +244,13 @@ class ModelSlotRegistry:
         ]
         if not candidates:
             return None
+        # An SSD Stream slot is its own choice, not the target's plain AR route.
         return sorted(
             candidates,
-            key=lambda candidate: self._variant_sort_key(candidate, "ar_default"),
+            key=lambda candidate: (
+                bool(candidate.runtime.get("expert_streaming")),
+                *self._variant_sort_key(candidate, "ar_default"),
+            ),
         )[0]
 
     def mtp_variant(self, slot: ModelSlot) -> ModelSlot | None:
@@ -438,6 +474,95 @@ def _parse_slot(raw: Any) -> ModelSlot:
         type(penalty) not in (int, float) or not 1.0 <= penalty <= 2.0
     ):
         raise ModelSlotError(f"{slot_id}.runtime.repetition_penalty must be a number in 1.0..2.0")
+    engine = runtime.get("server_engine", DEFAULT_SERVER_ENGINE)
+    if engine not in SERVER_ENGINES:
+        raise ModelSlotError(f"{slot_id}.runtime.server_engine is invalid: {engine!r}")
+    env_name = runtime.get("server_env")
+    if env_name is not None and (not isinstance(env_name, str) or not _ENV_NAME_RE.fullmatch(env_name)):
+        raise ModelSlotError(f"{slot_id}.runtime.server_env must be a lowercase env name like 'mlx_vlm07'")
+    stray = sorted(key for key in _UNSUPPORTED_RUNTIME_KEYS if key in runtime)
+    if stray:
+        raise ModelSlotError(f"{slot_id}.runtime.{stray[0]} is not supported by Agent TH")
+    # The memory flags are launcher features that need the launcher's native APC.
+    flags_ok = runtime.get("apc") == "native"
+    step = runtime.get("prefill_step_size")
+    if step is not None and (type(step) is not int or not 64 <= step <= 8192 or not flags_ok):
+        raise ModelSlotError(f"{slot_id}.runtime.prefill_step_size must be an integer 64..8192 on a native APC slot")
+    for memory_flag in ("vision_offload", "block_unused_libs"):
+        flag = runtime.get(memory_flag)
+        if flag is not None and (type(flag) is not bool or not flags_ok):
+            raise ModelSlotError(f"{slot_id}.runtime.{memory_flag} must be a boolean on a native APC slot")
+    for bool_key in ("thai_head", "keep_tool_schema_order", "ple_external", "qwen4_unfold_norms"):
+        value = runtime.get(bool_key)
+        if value is not None and type(value) is not bool:
+            raise ModelSlotError(f"{slot_id}.runtime.{bool_key} must be a boolean")
+    limit = runtime.get("cache_limit_bytes")
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise ModelSlotError(f"{slot_id}.runtime.cache_limit_bytes must be a non-negative integer")
+    expert_streaming = runtime.get("expert_streaming")
+    if expert_streaming is not None and type(expert_streaming) is not bool:
+        raise ModelSlotError(f"{slot_id}.runtime.expert_streaming must be a boolean")
+    if expert_streaming and draft is not None:
+        raise ModelSlotError(f"{slot_id}.runtime.expert_streaming is only valid on target_only (AR) slots")
+    ple_prefetch = runtime.get("ple_prefetch")
+    if ple_prefetch is not None:
+        # Reads the PLE rows of a token in parallel (scripts/ple_row_prefetch_patch.py): only meaningful with the
+        # external PLE store.
+        if type(ple_prefetch) is not bool:
+            raise ModelSlotError(f"{slot_id}.runtime.ple_prefetch must be a boolean")
+        if ple_prefetch and runtime.get("ple_external") is not True:
+            raise ModelSlotError(f"{slot_id}.runtime.ple_prefetch requires ple_external=true")
+    expert_slots = runtime.get("expert_slots")
+    if expert_slots is not None:
+        if not expert_streaming:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_slots requires expert_streaming=true")
+        if type(expert_slots) is not int or not 8 <= expert_slots <= 192:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_slots must be an integer 8..192")
+    profile = runtime.get("expert_slots_profile")
+    if profile is not None:
+        # Per-layer pool sizes at the same total RAM. The launcher checks the length against the model's MoE layer
+        # count; ``expert_slots`` then names the rounded mean.
+        if not expert_streaming:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_slots_profile requires expert_streaming=true")
+        if (not isinstance(profile, list) or not profile
+                or any(type(n) is not int or not 8 <= n <= 512 for n in profile)):
+            raise ModelSlotError(f"{slot_id}.runtime.expert_slots_profile must be a non-empty list of integers 8..512")
+        if expert_slots is None or expert_slots != round(sum(profile) / len(profile)):
+            raise ModelSlotError(f"{slot_id}.runtime.expert_slots must equal the rounded mean of expert_slots_profile")
+    active = expert_slots if expert_slots is not None else 32
+    idle_slots = runtime.get("expert_idle_slots")
+    if idle_slots is not None:
+        if not expert_streaming:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_idle_slots requires expert_streaming=true")
+        if type(idle_slots) is not int or not 8 <= idle_slots <= active:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_idle_slots must be an integer 8..expert_slots")
+    prefill_slots = runtime.get("expert_prefill_slots")
+    if prefill_slots is not None:
+        if expert_streaming is not True:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_prefill_slots requires expert_streaming=true")
+        if type(prefill_slots) is not int or not 8 <= prefill_slots <= active:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_prefill_slots must be an integer 8..expert_slots")
+    prefill_min = runtime.get("expert_prefill_min_tokens")
+    if prefill_min is not None:
+        if prefill_slots is None:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_prefill_min_tokens requires expert_prefill_slots")
+        if type(prefill_min) is not int or not 1024 <= prefill_min <= 262144:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_prefill_min_tokens must be an integer 1024..262144")
+    idle_s = runtime.get("expert_idle_s")
+    if idle_s is not None:
+        if idle_slots is None:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_idle_s requires expert_idle_slots")
+        if type(idle_s) is not int or not 60 <= idle_s <= 86400:
+            raise ModelSlotError(f"{slot_id}.runtime.expert_idle_s must be an integer 60..86400 seconds")
+    async_eval = runtime.get("expert_async_eval")
+    if async_eval is not None and (type(async_eval) is not bool or not expert_streaming):
+        raise ModelSlotError(f"{slot_id}.runtime.expert_async_eval must be a boolean on an expert-streaming slot")
+    floor = runtime.get("prefill_floor_tps")
+    if floor is not None and (isinstance(floor, bool) or not isinstance(floor, (int, float)) or not 1 <= floor <= 100000):
+        raise ModelSlotError(f"{slot_id}.runtime.prefill_floor_tps must be a number in 1..100000")
+    compact_base = runtime.get("compact_on_base_prefix")
+    if compact_base is not None and (type(compact_base) is not bool or runtime.get("apc") != "native"):
+        raise ModelSlotError(f"{slot_id}.runtime.compact_on_base_prefix must be a boolean on a native APC slot")
     min_block = runtime.get("draft_min_block_size")
     if min_block is not None and (
         draft is None or draft.engine == _MTP_ADAPTER
@@ -522,10 +647,13 @@ def validate_registry(payload: Any) -> ModelSlotRegistry:
     by_id = {slot.slot_id: slot for slot in slots}
     if default not in by_id:
         raise ModelSlotError("default_slot_id is unknown")
-    pairs: set[tuple[str, str, str]] = set()
+    pairs: set[tuple[str, str, str, str]] = set()
     for slot in slots:
+        # An SSD Stream slot serves the same target with no drafter, so the serving mode is part of the identity.
+        mode = "expert_stream" if slot.runtime.get("expert_streaming") else ""
         pair = (slot.target.repo_id, slot.target.revision,
-                "" if slot.draft is None else f"{slot.draft.repo_id}@{slot.draft.revision}")
+                "" if slot.draft is None else f"{slot.draft.repo_id}@{slot.draft.revision}",
+                mode)
         if pair in pairs:
             raise ModelSlotError(f"ambiguous duplicate target/draft pair: {pair}")
         pairs.add(pair)

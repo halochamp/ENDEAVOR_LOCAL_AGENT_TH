@@ -1,4 +1,4 @@
-"""Main system prompt for Qwen3 14B (Qwen/Qwen3-14B-MLX-4bit).
+"""Main system prompt for Qwen3.6 35B Uncensored Heretic (froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit).
 
 Started as a byte-identical copy of the shared TH prompt; tune this file for this model only.
 See system/__init__.py for how the active model's file is chosen.

@@ -149,19 +149,37 @@ def stop_model_server(timeout: float = _STOP_TIMEOUT, *, port: int | None = None
     _wait_until_port_free(timeout, port=target_port)
 
 
-def _server_env(model: str) -> dict[str, str]:
+def _selected_slot(model: str, slot_id: str | None):
+    """The slot to launch for ``model``: the given one, else the model's AR slot."""
+    import model_slots
+
+    try:
+        slot = (
+            model_slots.get_slot(slot_id) if slot_id is not None
+            else model_slots.get_slot_for_model(model)
+        )
+    except model_slots.ModelSlotError as exc:
+        raise ValueError(str(exc)) from None
+    if slot.model != model:
+        raise ValueError(f"slot {slot.slot_id!r} does not serve {model!r}")
+    return slot
+
+
+def _server_env(model: str, slot=None) -> dict[str, str]:
     """Environment for the TH-owned Standalone launcher only.
 
     APC settings come from the model registry rather than repo-ID branches, so
     a future model inherits the same owner lifecycle by declaring its native
-    APC contract in model_registry.json. Shared MAX never receives these values.
+    APC contract in model_registry.json; a slot's own runtime values (e.g. a
+    DFlash2 slot's APC memory ceiling) win. Shared MAX never receives these values.
     """
     from model_registry import get_native_apc_contract
 
     contract = get_native_apc_contract(model)
+    runtime = dict(slot.runtime) if slot is not None else {}
     env = dict(os.environ)
-    env["APC_ENABLED"] = "1" if contract.enabled else "0"
-    env["APC_EXACT_CACHE_ENTRIES"] = str(contract.exact_cache_entries)
+    env["APC_ENABLED"] = "1" if runtime.get("apc_enabled", contract.enabled) else "0"
+    env["APC_EXACT_CACHE_ENTRIES"] = str(runtime.get("apc_exact_cache_entries", contract.exact_cache_entries))
     env["APC_EXACT_PREFIX_GUARD_TOKENS"] = env.get("APC_EXACT_PREFIX_GUARD_TOKENS", "64")
     # mlx-vlm 0.7 would spill APC snapshots to ~/.cache/mlx-vlm/apc; they are derived
     # from private conversations, so the disk tier is never enabled (see
@@ -169,20 +187,36 @@ def _server_env(model: str) -> dict[str, str]:
     env["APC_DISK_ENABLED"] = "0"
     # The memory ceiling is part of the model's contract: set it when declared and
     # never inherit a stale value from the caller's environment otherwise.
-    if contract.memory_max_gb is None:
+    memory_max_gb = runtime.get("apc_memory_max_gb", contract.memory_max_gb)
+    if memory_max_gb is None:
         env.pop("APC_MEMORY_MAX_GB", None)
     else:
-        env["APC_MEMORY_MAX_GB"] = f"{contract.memory_max_gb:g}"
+        env["APC_MEMORY_MAX_GB"] = f"{float(memory_max_gb):g}"
     return env
 
 
-def _server_python() -> str:
+def _server_python(slot=None) -> str:
     """Interpreter that runs the owned model server.
 
     Defaults to the agent's own interpreter. ``V2_MODEL_SERVER_PYTHON`` lets the
     server live in a separate environment (for example one carrying a newer
     mlx-vlm than the agent environment); it must be an absolute executable path.
+    A slot that names another env (Qwen4: ``mlx_vlm084``) runs in that env's
+    interpreter, see ``config.server_env_python``.
     """
+    env_name = slot.server_env if slot is not None else "mlx_vlm07"
+    if env_name != "mlx_vlm07":
+        try:
+            raw = config.server_env_python(env_name)
+        except KeyError:
+            raise RuntimeError(f"model server env {env_name!r} is not configured") from None
+        path = os.path.expanduser(raw)
+        if not (os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK)):
+            raise RuntimeError(
+                f"{slot.label} needs the {env_name} python env (mlx-vlm 0.8.4); install it or set "
+                f"V2_MLX_VLM084_SERVER_PYTHON / V2_SERVER_ENV_{env_name.upper()} to its python: {raw!r}"
+            )
+        return path
     raw = os.environ.get("V2_MODEL_SERVER_PYTHON", "").strip()
     if not raw:
         return sys.executable
@@ -194,13 +228,16 @@ def _server_python() -> str:
     return path
 
 
-def start_model_server(model: str, *, port: int | None = None) -> subprocess.Popen:
+def start_model_server(
+    model: str, *, port: int | None = None, slot_id: str | None = None,
+) -> subprocess.Popen:
     model = str(model or "").strip()
     if model not in config.MODEL_CHOICES:
         raise ValueError(f"unsupported model: {model!r}")
+    slot = _selected_slot(model, slot_id)
     if not _LAUNCHER.is_file():
         raise RuntimeError(f"model launcher missing: {_LAUNCHER}")
-    server_python = _server_python()
+    server_python = _server_python(slot)
     target_port = _port(port)
     if _listener_pids(target_port):
         raise RuntimeError(f"cannot start model server: :{target_port} is already occupied")
@@ -213,12 +250,14 @@ def start_model_server(model: str, *, port: int | None = None) -> subprocess.Pop
                 server_python,
                 str(_LAUNCHER),
                 "--model", model,
+                "--slot", slot.slot_id,
+                "--slot-digest", slot.digest,
                 "--host", "127.0.0.1",
                 "--port", str(target_port),
                 "--enable-thinking",
             ],
             cwd=str(_PROJECT_DIR),
-            env=_server_env(model),
+            env=_server_env(model, slot),
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -276,7 +315,19 @@ def _switch_lock() -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def _ensure_model_server_locked(model: str, timeout: float, *, port: int | None = None) -> dict:
+def _command_slot(command: str) -> str | None:
+    """The ``--slot`` an owned launcher was started with (None for an older launch)."""
+    parts = str(command or "").split()
+    for index, part in enumerate(parts[:-1]):
+        if part == "--slot":
+            return parts[index + 1]
+    return None
+
+
+def _ensure_model_server_locked(
+    model: str, timeout: float, *, port: int | None = None, slot_id: str | None = None,
+) -> dict:
+    slot = _selected_slot(model, slot_id)
     target_port = _port(port)
     pids = _listener_pids(target_port)
     if pids:
@@ -291,10 +342,15 @@ def _ensure_model_server_locked(model: str, timeout: float, *, port: int | None 
             health = probe_model_health(port=target_port)
         except Exception:
             health = {}
-        if health.get("status") == "healthy" and str(health.get("loaded_model") or "") == model:
+        # Same model served another way (AR vs SSD Stream vs DFlash2) is a restart.
+        if (
+            health.get("status") == "healthy"
+            and str(health.get("loaded_model") or "") == model
+            and _command_slot(command) == slot.slot_id
+        ):
             return health
         stop_model_server(port=target_port)
-    proc = start_model_server(model, port=target_port)
+    proc = start_model_server(model, port=target_port, slot_id=slot.slot_id)
     return wait_for_model_ready(model, process=proc, timeout=timeout, port=target_port)
 
 
@@ -304,13 +360,14 @@ def _restart_model_server_locked(
     *,
     port: int | None = None,
     previous_port: int | None = None,
+    slot_id: str | None = None,
 ) -> dict:
     target_port = _port(port)
     old_port = target_port if previous_port is None else _port(previous_port)
     if target_port != old_port and _listener_pids(target_port):
         raise RuntimeError(f"cannot move model server: :{target_port} is already occupied")
     stop_model_server(port=old_port)
-    proc = start_model_server(model, port=target_port)
+    proc = start_model_server(model, port=target_port, slot_id=slot_id)
     return wait_for_model_ready(model, process=proc, timeout=timeout, port=target_port)
 
 
@@ -483,10 +540,17 @@ def model_server_status() -> dict:
     loaded = str(health.get("loaded_model") or "")
     result["loaded_model"] = loaded
     selected = config.get_model()
-    result["healthy"] = health.get("status") == "healthy" and loaded == selected
+    selected_slot = config.get_slot_id()
+    running_slot = _command_slot(command)
+    result["slot_id"] = running_slot
+    slot_ok = selected_slot is None or running_slot == selected_slot
+    result["healthy"] = health.get("status") == "healthy" and loaded == selected and slot_ok
     result["state"] = "ready" if result["healthy"] else "unhealthy"
     if not result["healthy"]:
-        result["error"] = f"loaded model {loaded!r} does not match owner selection {selected!r}"
+        if loaded == selected and not slot_ok:
+            result["error"] = f"running slot {running_slot!r} does not match owner selection {selected_slot!r}"
+        else:
+            result["error"] = f"loaded model {loaded!r} does not match owner selection {selected!r}"
     return result
 
 
@@ -528,7 +592,7 @@ def reconcile_runtime_server(timeout: float = _DEFAULT_SWITCH_TIMEOUT) -> dict:
         if control["desired_state"] == "stopped":
             stop_model_server()
             return model_server_status()
-        _ensure_model_server_locked(config.get_model(), timeout)
+        _ensure_model_server_locked(config.get_model(), timeout, slot_id=config.get_slot_id())
         return model_server_status()
 
 
@@ -540,7 +604,7 @@ def start_owner_model_server(timeout: float = _DEFAULT_SWITCH_TIMEOUT) -> dict:
         _write_control_unlocked(
             watchdog_enabled=control["watchdog_enabled"], desired_state="running"
         )
-        _ensure_model_server_locked(config.get_model(), timeout)
+        _ensure_model_server_locked(config.get_model(), timeout, slot_id=config.get_slot_id())
         return model_server_status()
 
 
@@ -570,6 +634,7 @@ def restart_owner_model_server(
         )
         _restart_model_server_locked(
             config.get_model(), timeout, port=config.get_server_port(), previous_port=previous_port,
+            slot_id=config.get_slot_id(),
         )
         return model_server_status()
 

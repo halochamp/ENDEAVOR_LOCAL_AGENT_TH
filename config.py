@@ -4,11 +4,12 @@
 
 """config.py — ENDEAVOR_AGENT_V2 configuration
 
-default: mlx-community/Qwen3.5-9B-4bit @ :8085 via mlx_vlm.server (>= 0.7.10)
-lightweight test VLM: mlx-community/Qwen3.5-2B-OptiQ-4bit
-text-only option: Qwen/Qwen3-14B-MLX-4bit
-balanced VLM option: mlx-community/Qwen3.8-27B-4bit
-optional high-quality model: unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit
+Models (same list as Agent MAX VLM, without Qwen3.8 Flash-Next), served by
+mlx_vlm.server @ :8085. Each model has one or more slots in model_slots.json:
+default: TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4 (AR)
+balanced VLM: mlx-community/Qwen3.8-27B-4bit (AR, DFlash2)
+high-quality VLM: froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit (AR, SSD Stream)
+next generation VLM: mlx-community/Qwen4-35B-A3B-4bit (AR, SSD Stream; mlx-vlm 0.8.4 env)
 สลับด้วย shared runtime config หรือ env var — ไม่ต้องแก้ code
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+import model_slots
 from model_registry import REGISTRY, get_model_spec
 
 # Auto-load .env from project root (silent if not found; shell exports take priority)
@@ -29,19 +31,23 @@ except ImportError:
     pass
 
 # ── Model + backend ───────────────────────────────────────────────────────
+def _conda_env_python(name: str) -> str:
+    """Python of a sibling conda env (same envs/ directory as this interpreter)."""
+    envs_dir = os.path.dirname(os.path.abspath(sys.prefix))
+    return os.path.join(envs_dir, name, "bin", "python")
+
+
 _DEFAULT_SERVER_PORT = 8085
 _SHARED_MAX_TEST_PORT = 8085
 _DEFAULT_URL = f"http://localhost:{_DEFAULT_SERVER_PORT}/v1"
 _DEFAULT_MODEL_SPEC = REGISTRY.role("default")
-_LIGHT_MODEL_SPEC = REGISTRY.role("light")
-_TEXT_MODEL_SPEC = REGISTRY.role("text")
 _BALANCED_MODEL_SPEC = REGISTRY.role("balanced")
 _HIGH_QUALITY_MODEL_SPEC = REGISTRY.role("high_quality")
+_NEXT_GENERATION_MODEL_SPEC = REGISTRY.role("next_generation")
 DEFAULT_MODEL = REGISTRY.default_model
-LIGHT_VLM_MODEL = _LIGHT_MODEL_SPEC.repo_id
-TEXT_MODEL = _TEXT_MODEL_SPEC.repo_id
 BALANCED_VLM_MODEL = _BALANCED_MODEL_SPEC.repo_id
 HIGH_QUALITY_MODEL = _HIGH_QUALITY_MODEL_SPEC.repo_id
+NEXT_GENERATION_MODEL = _NEXT_GENERATION_MODEL_SPEC.repo_id
 LOW_RAM_WARNING_BYTES = int((_HIGH_QUALITY_MODEL_SPEC.ram_warning_below_gib or 0) * 1024**3)
 SERVER_MODES = ("standalone", "shared_max")
 SERVER_MODE_LABELS = {
@@ -78,6 +84,58 @@ APC_BACKGROUND_TENANT = os.getenv("V2_APC_BACKGROUND_TENANT", "endeavor-th-backg
 # :8085) without taking process/model ownership from MAX VLM.
 MODEL_CHOICES = tuple(spec.repo_id for spec in REGISTRY.selectable_models)
 MODEL_LABELS = {spec.repo_id: spec.label for spec in REGISTRY.selectable_models}
+# A slot is one way of serving a model (AR, DFlash2, SSD Stream). The owner picks
+# a slot; ``model`` stays the slot's target repo for everything that keys on it.
+_SLOT_REGISTRY = model_slots.REGISTRY
+SLOT_CHOICES = tuple(
+    slot.slot_id for slot in _SLOT_REGISTRY.slots
+    if slot.selectable and slot.model in MODEL_CHOICES
+)
+SLOT_LABELS = {slot_id: _SLOT_REGISTRY.get(slot_id).label for slot_id in SLOT_CHOICES}
+DEFAULT_SLOT_ID = _SLOT_REGISTRY.default_slot_id
+
+
+def _default_slot_id_for(model: str) -> str | None:
+    """The plain AR slot of a model repo, or None for a repo without slots."""
+    try:
+        slot = model_slots.get_slot_for_model(model)
+    except model_slots.ModelSlotError:
+        return None
+    return slot.slot_id if slot.slot_id in SLOT_CHOICES else None
+
+
+def resolve_model_choice(value: str) -> tuple[str, str | None]:
+    """Map a UI/CLI choice (a slot id, or a model repo for older clients) to (model, slot_id)."""
+    value = str(value or "").strip()
+    if value in SLOT_CHOICES:
+        return _SLOT_REGISTRY.get(value).model, value
+    if value in MODEL_CHOICES:
+        return value, _default_slot_id_for(value)
+    if _LOCKED_MODEL and value == _LOCKED_MODEL:
+        return value, _default_slot_id_for(value)
+    raise ValueError(f"unsupported model: {value}")
+
+
+# Model servers run in their own python envs. ``mlx_vlm07`` is the mlx-vlm 0.7
+# env Agent TH has always used (V2_MODEL_SERVER_PYTHON, else this interpreter);
+# ``mlx_vlm084`` is the mlx-vlm 0.8.4 env Qwen4 needs (V2_MLX_VLM084_SERVER_PYTHON,
+# else a sibling conda env named mlx_vlm084). V2_SERVER_ENV_<NAME>=/path/to/python
+# adds or overrides any env by name.
+def server_env_pythons() -> dict[str, str]:
+    envs = {
+        "mlx_vlm07": os.getenv("V2_MODEL_SERVER_PYTHON", "").strip() or sys.executable,
+        "mlx_vlm084": os.getenv("V2_MLX_VLM084_SERVER_PYTHON", "").strip() or _conda_env_python("mlx_vlm084"),
+    }
+    prefix = "V2_SERVER_ENV_"
+    for key, value in os.environ.items():
+        if key.startswith(prefix) and value.strip():
+            envs[key[len(prefix):].lower()] = value.strip()
+    return envs
+
+
+def server_env_python(name: str) -> str:
+    """Interpreter of the named server env; ``KeyError`` for a name that is not configured."""
+    return server_env_pythons()[name]
 
 TEMPERATURE     = float(os.getenv("V2_TEMPERATURE",     "0.1"))
 MAX_TOKENS      = int(os.getenv("V2_MAX_TOKENS",        "16384"))  # Shared ceiling for thinking + response; 16384 leaves long-answer headroom even at Max thinking budget.
@@ -111,6 +169,8 @@ _ENV_MODEL_LOCKED = bool(_model_env and _MLX_BASE_URL_OVERRIDE)
 _LOCKED_MODEL = MODEL if _ENV_MODEL_LOCKED else ""
 _current_model = _LOCKED_MODEL or MODEL
 _current_standalone_model = _current_model
+_current_slot_id: str | None = DEFAULT_SLOT_ID if _current_model == DEFAULT_MODEL else _default_slot_id_for(_current_model)
+_current_standalone_slot_id: str | None = _current_slot_id
 _current_thinking_budget = THINKING_BUDGET
 _current_server_mode = "standalone"
 _current_server_port = _DEFAULT_SERVER_PORT
@@ -130,9 +190,19 @@ def physical_memory_bytes() -> int:
 
 
 def high_quality_model_warning_required(model: str, *, ram_bytes: int | None = None) -> bool:
-    """Warn (never block) when the selected registry model declares a RAM floor."""
+    """Warn (never block) when the selected registry model declares a RAM floor.
+
+    ``model`` may be a model repo or a slot id. An SSD Stream slot reads its
+    experts from disk, so it is the low-RAM route and never warns.
+    """
     try:
-        warning_gib = get_model_spec(str(model or "").strip()).ram_warning_below_gib
+        repo, slot_id = resolve_model_choice(model)
+    except ValueError:
+        return False
+    if slot_id is not None and _SLOT_REGISTRY.get(slot_id).expert_streaming:
+        return False
+    try:
+        warning_gib = get_model_spec(repo).ram_warning_below_gib
     except ValueError:
         return False
     if warning_gib is None:
@@ -154,11 +224,16 @@ def _runtime_payload(
     server_mode: str,
     server_port: int,
     standalone_model: str,
+    *,
+    slot_id: str | None = None,
+    standalone_slot_id: str | None = None,
 ) -> dict:
     return {
         "owner": "agent_th",
         "model": model,
+        "slot_id": slot_id,
         "standalone_model": standalone_model,
+        "standalone_slot_id": standalone_slot_id,
         "thinking_budget": int(thinking_budget),
         "thinking_preset_version": _THINKING_PRESET_VERSION,
         "server_mode": str(server_mode),
@@ -200,9 +275,24 @@ def _read_runtime_settings_file() -> dict | None:
         _validate_runtime_values(model, budget, mode, port)
         if standalone_model not in MODEL_CHOICES:
             raise ValueError("invalid standalone model")
+        # Files written before slots existed carry only the model: use its AR slot.
+        slot_id = _stored_slot_id(payload.get("slot_id"), model)
+        standalone_slot_id = _stored_slot_id(payload.get("standalone_slot_id"), standalone_model)
     except (TypeError, ValueError):
         return None
-    return _runtime_payload(model, budget, mode, port, standalone_model)
+    return _runtime_payload(
+        model, budget, mode, port, standalone_model,
+        slot_id=slot_id, standalone_slot_id=standalone_slot_id,
+    )
+
+
+def _stored_slot_id(value, model: str) -> str | None:
+    if value is None:
+        return _default_slot_id_for(model)
+    value = str(value)
+    if value not in SLOT_CHOICES or _SLOT_REGISTRY.get(value).model != model:
+        raise ValueError("slot does not belong to model")
+    return value
 
 
 def get_persisted_runtime_settings() -> dict | None:
@@ -212,21 +302,27 @@ def get_persisted_runtime_settings() -> dict | None:
 
 def refresh_runtime_settings_from_file() -> bool:
     global _current_model, _current_standalone_model, _current_thinking_budget, _current_server_mode, _current_server_port, MLX_BASE_URL
+    global _current_slot_id, _current_standalone_slot_id
     if _MLX_BASE_URL_OVERRIDE:
         return False
     payload = _read_runtime_settings_file()
     if payload is None:
         return False
     model = _LOCKED_MODEL or payload["model"]
+    slot_id = payload["slot_id"] if model == payload["model"] else _default_slot_id_for(model)
     changed = (
         model != _current_model
+        or slot_id != _current_slot_id
+        or payload["standalone_slot_id"] != _current_standalone_slot_id
         or payload["thinking_budget"] != _current_thinking_budget
         or payload["standalone_model"] != _current_standalone_model
         or payload["server_mode"] != _current_server_mode
         or payload["server_port"] != _current_server_port
     )
     _current_model = model
+    _current_slot_id = slot_id
     _current_standalone_model = payload["standalone_model"]
+    _current_standalone_slot_id = payload["standalone_slot_id"]
     _current_thinking_budget = payload["thinking_budget"]
     _current_server_mode = payload["server_mode"]
     _current_server_port = payload["server_port"]
@@ -238,18 +334,35 @@ def get_model() -> str:
     return _current_model
 
 
+def get_slot_id() -> str | None:
+    """Selected slot (how the model is served); None when the slot is not known."""
+    return _current_slot_id
+
+
+def get_slot() -> "model_slots.ModelSlot | None":
+    slot_id = get_slot_id()
+    if slot_id is None:
+        return None
+    try:
+        return model_slots.get_slot(slot_id)
+    except model_slots.ModelSlotError:
+        return None
+
+
 def adopt_shared_model(model: str) -> bool:
     """Use the model observed on the read-only shared MAX server for this process.
 
     This is intentionally transient: switching back to standalone persists an
-    explicit owner selection through ``set_runtime_settings``.
+    explicit owner selection through ``set_runtime_settings``. Agent TH cannot
+    see how the external server serves the model, so the slot is unknown.
     """
-    global _current_model
+    global _current_model, _current_slot_id
     model = str(model or "").strip()
     if model not in MODEL_CHOICES:
         raise ValueError(f"unsupported external server model: {model}")
     changed = model != _current_model
     _current_model = model
+    _current_slot_id = None
     return changed
 
 
@@ -257,9 +370,43 @@ def get_standalone_model() -> str:
     return _current_standalone_model
 
 
+def get_standalone_slot_id() -> str | None:
+    return _current_standalone_slot_id
+
+
 def get_model_label(model: str | None = None) -> str:
-    value = model or get_model()
+    value = model or get_slot_id() or get_model()
+    if value in SLOT_LABELS:
+        return SLOT_LABELS[value]
     return MODEL_LABELS.get(value, value.split("/")[-1])
+
+
+def get_repetition_penalty() -> float:
+    """Repetition penalty for the selected slot, resolved per call.
+
+    An explicit ``V2_REPETITION_PENALTY`` wins, then the slot's
+    ``runtime.repetition_penalty``, then ``REPETITION_PENALTY``. Qwen3.6
+    Uncensored writes malformed tool calls at 1.08 or more, so its slots carry
+    1.05; Qwen4 carries 1.0.
+    """
+    if _REPETITION_PENALTY_ENV:
+        return REPETITION_PENALTY
+    slot = get_slot()
+    if slot is None:
+        try:
+            slot = model_slots.get_slot_for_model(get_model())
+        except model_slots.ModelSlotError:
+            return REPETITION_PENALTY
+    value = slot.runtime.get("repetition_penalty")
+    return float(value) if value is not None else REPETITION_PENALTY
+
+
+def compact_on_base_prefix_enabled() -> bool:
+    """True when the selected slot summarizes on the agent's own prefix (slow prefill, e.g. SSD Stream)."""
+    if get_server_mode() != "standalone":
+        return False
+    slot = get_slot()
+    return bool(slot is not None and slot.runtime.get("compact_on_base_prefix") is True)
 
 
 def get_server_mode() -> str:
@@ -289,24 +436,31 @@ def get_thinking_budget_label(thinking_budget: int | None = None) -> str:
 
 
 def get_runtime_settings() -> dict:
+    # Options are slots: ``value`` is the slot id the owner picks and ``model``
+    # its target repo (download state and RAM notes key on the repo).
     if _LOCKED_MODEL:
         model_options = [{
             "value": _LOCKED_MODEL,
             "label": f"Env · {MODEL_LABELS.get(_LOCKED_MODEL, _LOCKED_MODEL)}",
+            "model": _LOCKED_MODEL,
         }]
     elif get_server_mode() == "shared_max":
         model_options = [{
             "value": get_model(),
             "label": f"External · {MODEL_LABELS.get(get_model(), get_model())}",
+            "model": get_model(),
         }]
     else:
         model_options = [
-            {"value": model, "label": MODEL_LABELS[model]}
-            for model in MODEL_CHOICES
+            {"value": slot_id, "label": SLOT_LABELS[slot_id], "model": _SLOT_REGISTRY.get(slot_id).model}
+            for slot_id in SLOT_CHOICES
         ]
     return {
         "model": get_model(),
+        "slot_id": get_slot_id(),
+        "selected": get_slot_id() or get_model(),
         "standalone_model": get_standalone_model(),
+        "standalone_slot_id": get_standalone_slot_id(),
         "thinking_budget": get_thinking_budget(),
         "server_mode": get_server_mode(),
         "server_port": get_server_port(),
@@ -332,23 +486,32 @@ def set_runtime_settings(
     server_mode: str | None = None,
     server_port: int | None = None,
 ) -> dict:
-    """Persist Agent TH model/budget/server-mode/port atomically."""
+    """Persist Agent TH model/budget/server-mode/port atomically.
+
+    ``model`` is a slot id, or a model repo (which selects that model's AR slot).
+    """
     global _current_model, _current_standalone_model, _current_thinking_budget, _current_server_mode, _current_server_port, MLX_BASE_URL
+    global _current_slot_id, _current_standalone_slot_id
     if _MLX_BASE_URL_OVERRIDE:
         raise ValueError("runtime UI selection is disabled when MLX_BASE_URL is overridden")
-    model = str(model or "").strip()
+    model, slot_id = resolve_model_choice(model)
     thinking_budget = int(thinking_budget)
     server_mode = get_server_mode() if server_mode is None else str(server_mode or "").strip()
     server_port = get_server_port() if server_port is None else _validate_server_port(server_port)
     _validate_runtime_values(model, thinking_budget, server_mode, server_port)
     with _runtime_settings_lock:
         old_model = _current_model
+        old_slot_id = _current_slot_id
         old_budget = _current_thinking_budget
         old_mode = _current_server_mode
         old_port = _current_server_port
-        standalone_model = model if server_mode == "standalone" else _current_standalone_model
+        if server_mode == "standalone":
+            standalone_model, standalone_slot_id = model, slot_id
+        else:
+            standalone_model, standalone_slot_id = _current_standalone_model, _current_standalone_slot_id
         payload = _runtime_payload(
             model, thinking_budget, server_mode, server_port, standalone_model,
+            slot_id=slot_id, standalone_slot_id=standalone_slot_id,
         )
         state_dir = os.path.dirname(_RUNTIME_SETTINGS_PATH)
         os.makedirs(state_dir, exist_ok=True)
@@ -364,13 +527,16 @@ def set_runtime_settings(
                 pass
             raise
         _current_model = model
+        _current_slot_id = slot_id
         _current_standalone_model = standalone_model
+        _current_standalone_slot_id = standalone_slot_id
         _current_thinking_budget = thinking_budget
         _current_server_mode = server_mode
         _current_server_port = server_port
         MLX_BASE_URL = get_mlx_base_url()
     return {
-        "model_changed": model != old_model,
+        # A new slot of the same model (e.g. AR -> SSD Stream) restarts the server too.
+        "model_changed": model != old_model or slot_id != old_slot_id,
         "thinking_budget_changed": thinking_budget != old_budget,
         "server_mode_changed": server_mode != old_mode,
         "server_port_changed": server_port != old_port,
@@ -383,6 +549,7 @@ refresh_runtime_settings_from_file()
 # 1.1: raised from 1.05 — disrupts repetitive thinking loops faster without corrupting tool JSON.
 # 0.0 = disabled (server default). Lower to 1.02 if JSON breaks.
 REPETITION_PENALTY = float(os.getenv("V2_REPETITION_PENALTY", "1.1"))
+_REPETITION_PENALTY_ENV = os.getenv("V2_REPETITION_PENALTY") is not None
 
 # Single-node design: 1 loop ครอบ create_plan + N steps × ~3 tool calls + synthesis
 # 4-step research ≈ 1 + 12 + 1 ≈ 14, ใส่ headroom เป็น 50 (advisor Q5)
@@ -495,10 +662,6 @@ PDF_TO_TEXT_CACHE_MAX_AGE_SECONDS = _pdf_env_int("V2_PDF_CACHE_MAX_AGE", 86400, 
 # worker process.  Nothing is downloaded: install the env and the weights yourself (README, "Text to Speech").  Staging lives
 # in the ignored workspace; finished audio lives in workspace/text_to_speech; voices are folders under
 # workspace/text_to_speech/voices/<id>/ with ref_voice.wav (mono, 2-8 s) + ref_voice.txt (its exact words) [+ voice.json].
-def _conda_env_python(name: str) -> str:
-    envs_dir = os.path.dirname(os.path.abspath(sys.prefix))
-    return os.path.join(envs_dir, name, "bin", "python")
-
 TTS_PRIVATE_DIR = os.path.join(WORKSPACE, ".text_to_speech")
 TTS_OUTPUT_DIR = os.path.join(WORKSPACE, "text_to_speech")
 TTS_VOICES_DIR = os.path.join(TTS_OUTPUT_DIR, "voices")

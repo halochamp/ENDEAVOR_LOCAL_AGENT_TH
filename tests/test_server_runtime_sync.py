@@ -66,12 +66,16 @@ class ServerRuntimeSyncTests(unittest.TestCase):
 
     def test_runtime_payload_exposes_vlm_labels_consistently(self) -> None:
         payload = srv._runtime_settings_payload()
-        labels = {item["value"]: item["label"] for item in payload["model_options"]}
-        self.assertEqual(labels[srv._config.LIGHT_VLM_MODEL], "Qwen3.5 2B · AR")
-        self.assertEqual(labels[srv._config.DEFAULT_MODEL], "Qwen3.5 9B · AR")
-        self.assertEqual(labels[srv._config.TEXT_MODEL], "Qwen3 14B · AR")
-        self.assertEqual(labels[srv._config.BALANCED_VLM_MODEL], "Qwen3.8 27B · VLM")
-        self.assertEqual(labels[srv._config.HIGH_QUALITY_MODEL], "Qwen3.6 35B · VLM")
+        options = {item["value"]: item for item in payload["model_options"]}
+        # One menu entry per model slot; each carries its model repo.
+        self.assertEqual(options["qwen35-9b-uncensored-ar"]["label"], "Qwen3.5 9B Uncensored · AR")
+        self.assertEqual(options["qwen35-9b-uncensored-ar"]["model"], srv._config.DEFAULT_MODEL)
+        self.assertEqual(options["qwen38-27b-ar"]["model"], srv._config.BALANCED_VLM_MODEL)
+        self.assertEqual(options["qwen36-heretic-35b-stream"]["label"], "Qwen3.6 35B Uncensored · SSD Stream")
+        self.assertEqual(options["qwen36-heretic-35b-stream"]["model"], srv._config.HIGH_QUALITY_MODEL)
+        self.assertEqual(options["qwen4-35b-vlm-stream"]["model"], srv._config.NEXT_GENERATION_MODEL)
+        self.assertEqual({o["model"] for o in options.values()}, set(srv._config.MODEL_CHOICES))
+        self.assertEqual(payload["selected"], payload["slot_id"] or payload["model"])
 
     def test_authenticated_rest_runtime_route_uses_same_owner_apply_seam(self) -> None:
         expected = {"type": "runtime_settings", "switch_state": "ready"}
@@ -104,7 +108,7 @@ class ServerRuntimeSyncTests(unittest.TestCase):
         rebuild.assert_called_once_with(reload_prompts=False)  # budget/port only: the prompt is not reloaded
 
     def test_watchdog_sync_adopts_external_standalone_model_before_reconcile(self) -> None:
-        model = srv._config.TEXT_MODEL
+        model = srv._config.NEXT_GENERATION_MODEL
         self._write(model=model, budget=512)
         events = []
         original_sync = srv._sync_runtime_settings_from_owner_file_if_idle
@@ -200,18 +204,21 @@ class ServerRuntimeSyncTests(unittest.TestCase):
 
     def test_model_switch_reloads_prompts_and_reports_the_loaded_prompt_file(self) -> None:
         cfg = srv._config
-        other = "mlx-community/Qwen3.5-2B-OptiQ-4bit"
+        other = cfg.NEXT_GENERATION_MODEL
         self.assertNotEqual(cfg.DEFAULT_MODEL, other)
         warm = AsyncMock(return_value={"ready": True, "prefix_tokens": 18499, "seconds": 3.2})
         with patch.object(srv, "_rebuild_runtime_llms") as rebuild, \
              patch.object(srv, "_prepare_base_prompt_after_switch", new=warm), \
              patch.object(srv, "_start_owner_model_server", return_value={"healthy": True}), \
              patch.object(srv, "_restart_owner_model_server"):
-            switched = asyncio.run(srv._apply_runtime_settings(other, 1024, "standalone", 8085))
-            budget_only = asyncio.run(srv._apply_runtime_settings(other, 512, "standalone", 8085))
+            # Qwen4 warns on a small-RAM machine; the confirmation is not what this test is about.
+            switched = asyncio.run(srv._apply_runtime_settings(other, 1024, "standalone", 8085,
+                                                               confirmed_low_ram=True))
+            budget_only = asyncio.run(srv._apply_runtime_settings(other, 512, "standalone", 8085,
+                                                                  confirmed_low_ram=True))
         self.assertEqual(switched["switch_state"], "ready")
-        self.assertEqual(switched["model_label"], cfg.MODEL_LABELS[other])
-        self.assertEqual(switched["base_prompt"]["file"], "system/qwen35_2b.py")
+        self.assertEqual(switched["model_label"], cfg.SLOT_LABELS["qwen4-35b-vlm-ar"])
+        self.assertEqual(switched["base_prompt"]["file"], "system/qwen4_35b.py")
         self.assertGreater(switched["base_prompt"]["chars"], 1000)
         self.assertEqual(len(switched["base_prompt"]["sha12"]), 12)
         self.assertIs(switched["base_prompt"]["ready"], True)       # the real warm result is reported
@@ -272,7 +279,7 @@ class ServerRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(purged[-1], "__cache_warm__")  # cleaned up even on failure
 
     def test_rebuild_reloads_prompt_files_only_when_asked(self) -> None:
-        with patch("system.reload_prompts", return_value=["qwen35_9b"]) as reload, \
+        with patch("system.reload_prompts", return_value=["qwen35_9b_uncensored"]) as reload, \
              patch.object(srv._graph, "invalidate_llm_cache"), patch.object(srv._planner, "invalidate_llm_cache"), \
              patch.object(srv._summarize_tool, "invalidate_llm_cache"), \
              patch.object(srv._state, "_rebuild_app"), patch.object(srv._state, "_get_skill_tools", return_value=[]):
@@ -283,7 +290,7 @@ class ServerRuntimeSyncTests(unittest.TestCase):
 
     def test_owner_file_model_change_triggers_a_prompt_reload(self) -> None:
         cfg = srv._config
-        other = "mlx-community/Qwen3.5-2B-OptiQ-4bit"
+        other = cfg.NEXT_GENERATION_MODEL
         def adopt():
             cfg._current_model = other
             return True

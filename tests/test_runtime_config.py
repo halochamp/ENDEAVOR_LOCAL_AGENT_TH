@@ -22,6 +22,8 @@ class SharedRuntimeConfigTests(unittest.TestCase):
         self._model = config._current_model
         self._budget = config._current_thinking_budget
         self._standalone_model = config._current_standalone_model
+        self._slot_id = config._current_slot_id
+        self._standalone_slot_id = config._current_standalone_slot_id
         self._mode = config._current_server_mode
         self._port = config._current_server_port
         self._locked = config._LOCKED_MODEL
@@ -33,6 +35,8 @@ class SharedRuntimeConfigTests(unittest.TestCase):
         config._MLX_BASE_URL_OVERRIDE = ""
         config._current_model = config.DEFAULT_MODEL
         config._current_standalone_model = config.DEFAULT_MODEL
+        config._current_slot_id = config.DEFAULT_SLOT_ID
+        config._current_standalone_slot_id = config.DEFAULT_SLOT_ID
         config._current_thinking_budget = 1024
         config._current_server_mode = "standalone"
         config._current_server_port = 8085
@@ -43,6 +47,8 @@ class SharedRuntimeConfigTests(unittest.TestCase):
         config._current_model = self._model
         config._current_thinking_budget = self._budget
         config._current_standalone_model = self._standalone_model
+        config._current_slot_id = self._slot_id
+        config._current_standalone_slot_id = self._standalone_slot_id
         config._current_server_mode = self._mode
         config._current_server_port = self._port
         config._LOCKED_MODEL = self._locked
@@ -52,11 +58,12 @@ class SharedRuntimeConfigTests(unittest.TestCase):
 
     def test_labels_options_and_default_server_contract(self) -> None:
         settings = config.get_runtime_settings()
-        self.assertEqual(config.get_model_label(), "Qwen3.5 9B · AR")
-        self.assertEqual(config.MODEL_LABELS[config.LIGHT_VLM_MODEL], "Qwen3.5 2B · AR")
-        self.assertEqual(config.MODEL_LABELS[config.TEXT_MODEL], "Qwen3 14B · AR")
+        self.assertEqual(config.get_model_label(), "Qwen3.5 9B Uncensored · AR")
         self.assertEqual(config.MODEL_LABELS[config.BALANCED_VLM_MODEL], "Qwen3.8 27B · VLM")
-        self.assertEqual(config.MODEL_LABELS[config.HIGH_QUALITY_MODEL], "Qwen3.6 35B · VLM")
+        self.assertEqual(config.MODEL_LABELS[config.HIGH_QUALITY_MODEL], "Qwen3.6 35B Uncensored · VLM")
+        self.assertEqual(config.MODEL_LABELS[config.NEXT_GENERATION_MODEL], "Qwen4 35B · VLM")
+        self.assertEqual(settings["selected"], config.DEFAULT_SLOT_ID)
+        self.assertEqual([x["value"] for x in settings["model_options"]], list(config.SLOT_CHOICES))
         self.assertEqual(config.get_thinking_budget_label(), "High")
         self.assertEqual(settings["server_mode"], "standalone")
         self.assertEqual(settings["server_port"], 8085)
@@ -128,16 +135,37 @@ class SharedRuntimeConfigTests(unittest.TestCase):
         self.assertNotIn("thinking_budget", no_think["extra_body"])
         self.assertIs(no_think["extra_body"]["enable_thinking"], False)
 
-    def test_default_model_is_qwen35_9b_and_other_models_are_selectable(self) -> None:
-        self.assertEqual(config.DEFAULT_MODEL, "mlx-community/Qwen3.5-9B-4bit")
-        self.assertEqual(config.LIGHT_VLM_MODEL, "mlx-community/Qwen3.5-2B-OptiQ-4bit")
-        self.assertEqual(config.TEXT_MODEL, "Qwen/Qwen3-14B-MLX-4bit")
+    def test_default_model_is_the_uncensored_9b_and_the_max_models_are_selectable(self) -> None:
+        self.assertEqual(config.DEFAULT_MODEL, "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4")
         self.assertEqual(config.BALANCED_VLM_MODEL, "mlx-community/Qwen3.8-27B-4bit")
-        self.assertEqual(config.MODEL_CHOICES[0], config.DEFAULT_MODEL)
-        self.assertEqual(config.MODEL_CHOICES[1], config.LIGHT_VLM_MODEL)
-        self.assertEqual(config.MODEL_CHOICES[2], config.TEXT_MODEL)
-        self.assertEqual(config.MODEL_CHOICES[3], config.BALANCED_VLM_MODEL)
-        self.assertEqual(config.MODEL_CHOICES[4], config.HIGH_QUALITY_MODEL)
+        self.assertEqual(config.HIGH_QUALITY_MODEL, "froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit")
+        self.assertEqual(config.NEXT_GENERATION_MODEL, "mlx-community/Qwen4-35B-A3B-4bit")
+        self.assertEqual(
+            list(config.MODEL_CHOICES),
+            [config.DEFAULT_MODEL, config.BALANCED_VLM_MODEL, config.HIGH_QUALITY_MODEL,
+             config.NEXT_GENERATION_MODEL],
+        )
+        self.assertEqual(config.DEFAULT_SLOT_ID, "qwen35-9b-uncensored-ar")
+
+    def test_a_slot_id_selects_its_model_and_persists(self) -> None:
+        self.assertEqual(config.resolve_model_choice("qwen36-heretic-35b-stream"),
+                         (config.HIGH_QUALITY_MODEL, "qwen36-heretic-35b-stream"))
+        self.assertEqual(config.resolve_model_choice(config.HIGH_QUALITY_MODEL),
+                         (config.HIGH_QUALITY_MODEL, "qwen36-heretic-35b-ar"))
+        changed = config.set_runtime_settings(
+            model="qwen36-heretic-35b-stream", thinking_budget=1024,
+            server_mode="standalone", server_port=8085,
+        )
+        self.assertTrue(changed["model_changed"])
+        self.assertEqual(config.get_slot_id(), "qwen36-heretic-35b-stream")
+        self.assertEqual(config.get_model(), config.HIGH_QUALITY_MODEL)
+        payload = json.loads(Path(config._RUNTIME_SETTINGS_PATH).read_text(encoding="utf-8"))
+        self.assertEqual(payload["slot_id"], "qwen36-heretic-35b-stream")
+        # The SSD Stream slot keeps its experts on disk, so it never asks for the low-RAM confirmation.
+        self.assertFalse(config.high_quality_model_warning_required("qwen36-heretic-35b-stream", ram_bytes=8 * 2**30))
+        self.assertTrue(config.high_quality_model_warning_required("qwen36-heretic-35b-ar", ram_bytes=8 * 2**30))
+        with self.assertRaises(ValueError):
+            config.resolve_model_choice("qwen38-flash-next-ar")
 
     def test_runtime_port_moves_endpoint_and_persists_owner_state(self) -> None:
         changed = config.set_runtime_settings(
@@ -153,6 +181,8 @@ class SharedRuntimeConfigTests(unittest.TestCase):
             "owner": "agent_th",
             "model": config.DEFAULT_MODEL,
             "standalone_model": config.DEFAULT_MODEL,
+            "slot_id": config.DEFAULT_SLOT_ID,
+            "standalone_slot_id": config.DEFAULT_SLOT_ID,
             "thinking_budget": 512,
             "thinking_preset_version": 2,
             "server_mode": "standalone",
@@ -234,7 +264,7 @@ class SharedRuntimeConfigTests(unittest.TestCase):
         restart.assert_not_called()
 
     def test_cli_model_change_restarts_owned_standalone_server(self) -> None:
-        new = config.TEXT_MODEL
+        new = config.NEXT_GENERATION_MODEL
         with patch.object(endeavor_agent, "get_model_server_control_settings", return_value={"desired_state": "running"}), \
              patch.object(endeavor_agent, "restart_owner_model_server", return_value={"healthy": True}) as restart:
             changed = endeavor_agent._apply_cli_runtime_settings(new, 2048)

@@ -14,6 +14,7 @@ import logging
 import os
 import re
 from typing import Annotated, TypedDict
+from urllib.parse import urlparse
 
 import uuid
 
@@ -27,6 +28,7 @@ from react import (
     ctx_stats,
     get_system_prompt,
     prepare_turn_vision_messages,
+    render_active_prompt,
     suspend_vision_publication,
 )
 import tool_claim_guard
@@ -52,6 +54,24 @@ _SYNTH_RETRY_PROMPT = (
     "หากมีผลค้นหาที่เกี่ยวข้องกับคำถามนี้ ให้ระบุข้อเท็จจริงและตัวเลขจากผลนั้น "
     "อย่าพูดว่า 'ดูข้างบน' และอย่าตอบคำถามอื่นที่ไม่ใช่คำถามนี้"
 )
+# Forked from Agent MAX VLM: an empty final answer is retried on the SAME
+# request prefix as the main agent (same system prompt, same render, same tool
+# schemas, same thinking switch) so the local server's prompt cache is reused
+# instead of a cold prefill. The model must answer from evidence already in
+# context, without another tool round.
+_TRUNCATED_EMPTY_RECOVERY_PROMPT = (
+    _SYNTH_RETRY_PROMPT
+    + "\nรอบก่อนใช้ generation budget หมดก่อนเริ่มคำตอบสุดท้าย ตอนนี้ใช้หลักฐานที่มีอยู่แล้วและตอบทันที "
+      "ห้ามเรียกเครื่องมือเพิ่ม ห้ามเริ่ม reasoning รอบใหม่ และส่งเฉพาะคำตอบสุดท้ายที่กระชับแต่ครบถ้วน"
+)
+_EMPTY_STOP_RECOVERY_PROMPT = (
+    _SYNTH_RETRY_PROMPT
+    + "\nรอบก่อนจบโดยไม่มีคำตอบสุดท้าย ตอนนี้ใช้หลักฐานที่มีอยู่แล้วและตอบทันที "
+      "ห้ามเรียกเครื่องมือเพิ่ม ห้ามเริ่ม reasoning รอบใหม่ และส่งเฉพาะคำตอบสุดท้าย "
+      "หากมีไฟล์หรืองานที่ยังแก้ไม่สำเร็จตามผล tool ให้รายงานตามจริงว่าส่วนไหนเสร็จแล้วและส่วนไหนยังค้าง "
+      "ห้ามบอกว่าเสร็จแล้วถ้ายังไม่ได้แก้จริง"
+)
+_PRIMARY_RECOVERY_THINKING_BUDGET = 256
 
 # ── Deterministic search/research intercept (mirrors ENDEAVOR_VISION _inject_intent_hint) ──
 # Explicit research/search VERBS only — NOT bare "หา" (avoids matching "หาค่าเฉลี่ย" = compute).
@@ -261,20 +281,58 @@ class V2State(TypedDict):
 
 
 _REACT = None  # set by build_graph
-_SYNTH_LLM = None   # cached synthesis LLM (no-thinking, max_tokens=2048)
+_SYNTH_LLM = None   # cached synthesis LLM (no-thinking, max_tokens=4096)
+_PRIMARY_RECOVERY_LLM = None  # empty-answer recovery on the main agent's cached prefix
+_PRIMARY_RECOVERY_THINKING = None
 _COMPACT_LLM = None  # cached compact-summarizer LLM (no-thinking, max_tokens=250)
+_COMPACT_BASE_LLM = None  # summarizer on the main agent's system+tools prefix (see _compact_base_request)
 
 
 def invalidate_llm_cache() -> None:
     """Drop model-bound helper clients after runtime model/budget changes."""
-    global _SYNTH_LLM, _COMPACT_LLM
+    global _SYNTH_LLM, _COMPACT_LLM, _COMPACT_BASE_LLM, _PRIMARY_RECOVERY_LLM, _PRIMARY_RECOVERY_THINKING
     _SYNTH_LLM = None
     _COMPACT_LLM = None
+    _COMPACT_BASE_LLM = None
+    _PRIMARY_RECOVERY_LLM = None
+    _PRIMARY_RECOVERY_THINKING = None
 
-_COMPACT_TRIGGER = 1.00   # compact เมื่อ context เต็ม ≥ 100%
-_COMPACT_RESET   = 0.70   # cooldown หายหลัง context ลงต่ำกว่า 70%
+# Compaction policy forked from Agent MAX VLM.
+_COMPACT_TRIGGER = 0.50   # compact เมื่อ context เต็ม ≥ 50%
+_COMPACT_RESET   = 0.45   # cooldown หายหลัง context ลงต่ำกว่า 45%
 _COMPACT_MIN_MSGS = 4     # ต้องมีอย่างน้อย 4 messages ถึงจะ compact
 _COMPACT_STRIP_MAX_CHARS = 5000  # stripped H+A pairs ≤ this → skip LLM summarization
+# A turn boundary is a usable cut only if it summarizes at least this share of
+# the history. When one long tool loop dominates, the nearest boundary sits at
+# its start (~10-15%): that compaction frees almost nothing, the cooldown never
+# lifts, and the history grows to the ceiling where the sliding window moves the
+# prompt prefix every step (a cold prefill each step).
+_COMPACT_MIN_SUMMARIZED_SHARE = 0.30
+
+
+def _message_text_content(message) -> str:
+    """Plain text of a message whose content may be a list of blocks."""
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+            if not isinstance(block, dict) or block.get("type") in (None, "text")
+        )
+    return str(content or "")
+
+
+def _drop_leading_tool_messages(msgs: list) -> list:
+    """A trim/compaction front cut can land between an AIMessage(tool_calls)
+    and its ToolMessage, leaving an orphan ToolMessage at the window start that
+    the chat template rejects. Drop leading ToolMessages until the window starts
+    on a clean boundary."""
+    i = 0
+    while i < len(msgs) and isinstance(msgs[i], ToolMessage):
+        i += 1
+    return msgs[i:] if i else msgs
 
 
 def _find_turn_cut(msgs: list) -> int:
@@ -291,10 +349,11 @@ def _find_turn_cut(msgs: list) -> int:
     target = total // 2
 
     # Collect (index, cumulative_chars_before) for each valid turn-boundary cut
+    # that summarizes a real share of the history.
     cuts = []
     cumulative = 0
     for i, m in enumerate(msgs):
-        if isinstance(m, HumanMessage) and i > 0:
+        if isinstance(m, HumanMessage) and i > 0 and cumulative >= total * _COMPACT_MIN_SUMMARIZED_SHARE:
             cuts.append((i, cumulative))
         cumulative += len(str(m.content))
 
@@ -304,14 +363,75 @@ def _find_turn_cut(msgs: list) -> int:
         if best_idx > 0:
             return best_idx
 
-    # Fallback: cut at message boundary closest to 50% (single huge turn)
+    # Fallback: cut at message boundary closest to 50% (single huge turn).
+    # Must not split a tool call/result pair: a cut landing on a ToolMessage
+    # makes kept[0] an orphan ToolMessage that the chat template rejects.
+    # Advance past ToolMessages to a clean boundary; if none exists before the
+    # end, return 0 (skip compaction this turn — degrade, never raise).
     cumulative = 0
     for i, m in enumerate(msgs[:-1]):   # keep at least 1 message
         cumulative += len(str(m.content))
         if cumulative >= target:
-            return i + 1
+            cut = i + 1
+            while cut < len(msgs) and isinstance(msgs[cut], ToolMessage):
+                cut += 1
+            return cut if cut < len(msgs) else 0
 
     return 0
+
+
+def _compact_base_request():
+    """(system_text, tools) of the live agent's request when the active model
+    summarizes ON the main prefix, else None.
+
+    Enabled per model by ``config.compact_on_base_prefix_enabled()`` (slow
+    prefill, e.g. SSD-streamed experts): the separate summarizer request (system
+    prompt WITHOUT tool schemas) shares only a short prefix with the agent, so
+    each heavy compaction cold-prefills the whole system block. Sending the
+    identical system text + tools on the main cache tenant reuses it.
+    """
+    try:
+        import config as _config
+        enabled = getattr(_config, "compact_on_base_prefix_enabled", None)
+        if enabled is None or enabled() is not True:
+            return None
+        import react as _react
+        system = get_system_prompt()
+        if not system:
+            return None
+        return system, (_react.active_tools() or None)
+    except Exception:
+        return None
+
+
+_COMPACT_BASE_THINKING_BUDGET = 128  # reasoning allowed when the agent's own render is thinking-on
+
+
+def _get_compact_base_llm(tools):
+    """Summarizer on the agent's base prefix. It must send the SAME
+    enable_thinking as the agent: with thinking on, the reasoning is capped by a
+    small budget and the answer follows."""
+    global _COMPACT_BASE_LLM
+    try:
+        import react as _react
+        thinking = _react.active_static_thinking()
+    except Exception:
+        thinking = True
+    if _COMPACT_BASE_LLM is None or getattr(_COMPACT_BASE_LLM, "_endeavor_thinking", None) != thinking:
+        if thinking:
+            built = build_llm(apc_cache=True, temperature=0.1,
+                              max_tokens=_COMPACT_BASE_THINKING_BUDGET + 450,
+                              extra_body={"enable_thinking": True},
+                              thinking_budget_override=_COMPACT_BASE_THINKING_BUDGET)
+        else:
+            built = build_llm(apc_cache=True, temperature=0.1, max_tokens=250,
+                              extra_body={"enable_thinking": False})
+        try:
+            object.__setattr__(built, "_endeavor_thinking", thinking)
+        except Exception:
+            pass
+        _COMPACT_BASE_LLM = built
+    return _COMPACT_BASE_LLM.bind_tools(tools) if tools else _COMPACT_BASE_LLM
 
 
 def _get_compact_llm():
@@ -332,10 +452,53 @@ def _get_synth_llm():
         _SYNTH_LLM = build_llm(
             apc_cache=False,
             temperature=0.1,
-            max_tokens=2048,
+            max_tokens=4096,  # no-thinking → the whole budget is answer text
             extra_body={"enable_thinking": False},
         )
     return _SYNTH_LLM
+
+
+def _get_primary_recovery_llm():
+    """Empty-answer recovery LLM that keeps the main agent's request prefix.
+
+    Forked from Agent MAX VLM:
+    - Matches ``react.active_static_thinking()``: with thinking on it sends
+      ``enable_thinking=True`` with a small fixed budget, because some chat
+      templates render the thinking state into the system block and flipping it
+      would share no cached prefix.
+    - Uses the main APC tenant (``apc_cache=True``) so the cached main prefix is
+      reused instead of a cold prefill.
+    - Binds the exact active toolset so tool schemas stay byte-stable; any tool
+      call in the reply is rejected by the caller.
+    """
+    global _PRIMARY_RECOVERY_LLM, _PRIMARY_RECOVERY_THINKING
+    try:
+        import react as _react
+        thinking = _react.active_static_thinking()
+        tools = _react.active_tools()
+    except Exception:
+        thinking, tools = True, []
+    if _PRIMARY_RECOVERY_LLM is None or _PRIMARY_RECOVERY_THINKING != thinking:
+        if thinking:
+            llm = build_llm(
+                apc_cache=True,
+                temperature=0.1,
+                max_tokens=4096,
+                extra_body={"enable_thinking": True},
+                thinking_budget_override=_PRIMARY_RECOVERY_THINKING_BUDGET,
+            )
+        else:
+            llm = build_llm(
+                apc_cache=True,
+                temperature=0.1,
+                max_tokens=4096,
+                extra_body={"enable_thinking": False},
+            )
+        if tools:
+            llm = llm.bind_tools(list(tools))
+        _PRIMARY_RECOVERY_LLM = llm
+        _PRIMARY_RECOVERY_THINKING = thinking
+    return _PRIMARY_RECOVERY_LLM
 
 
 def _strip_tool_messages(msgs: list) -> list:
@@ -350,7 +513,7 @@ def _strip_tool_messages(msgs: list) -> list:
         or (
             isinstance(m, AIMessage)
             and not (getattr(m, "tool_calls", None) or [])
-            and (m.content or "").strip()
+            and _message_text_content(m).strip()
         )
     ]
 
@@ -364,7 +527,7 @@ def _compact_core(msgs_to_sum: list) -> str:
       LLM summarize the stripped pairs (not the originals — avoids feeding tool JSON noise).
     """
     stripped = _strip_tool_messages(msgs_to_sum)
-    stripped_chars = sum(len(str(m.content)) for m in stripped)
+    stripped_chars = sum(len(_message_text_content(m)) for m in stripped)
 
     if stripped_chars <= _COMPACT_STRIP_MAX_CHARS:
         if not stripped:
@@ -372,7 +535,7 @@ def _compact_core(msgs_to_sum: list) -> str:
         lines = []
         for m in stripped:
             role = "User" if isinstance(m, HumanMessage) else "Assistant"
-            content = (m.content or "").strip()[:500]
+            content = _message_text_content(m).strip()[:500]
             lines.append(f"{role}: {content}")
         return "\n".join(lines)
 
@@ -385,13 +548,33 @@ def _summarize_for_compact(msgs: list) -> str:
     lines = []
     for m in msgs:
         role = type(m).__name__.replace("Message", "")
-        content = (m.content or "").strip()
+        content = _message_text_content(m).strip()
         if content:
             lines.append(f"{role}: {content[:300]}")
 
     if not lines:
         return f"({len(msgs)} earlier messages — no content)"
 
+    task = (
+        "TASK (one-off — ignore your usual role for this message): "
+        "summarize the following conversation segment in English. "
+        "Be concise. Preserve key decisions, requirements, unresolved issues, "
+        "and exact identifiers/paths when important. "
+        "Max 1000 characters total.\n\n" + "\n".join(lines)
+    )
+    # Summarizer output is internal state, never part of the user's answer:
+    # an empty callbacks list keeps its tokens out of the UI stream.
+    base = _compact_base_request()
+    if base is not None:
+        try:
+            resp = _get_compact_base_llm(base[1]).invoke(
+                [SystemMessage(content=base[0]), HumanMessage(content=task)], config={"callbacks": []})
+            text = _message_text_content(resp).strip()
+            if text and not (getattr(resp, "tool_calls", None) or []):
+                return text[:1000]
+            log.warning("[compact] base-prefix summary came back empty (tool call?); using the separate summarizer")
+        except Exception as e:
+            log.warning(f"[compact] base-prefix summary failed ({type(e).__name__}); using the separate summarizer")
     try:
         llm = _get_compact_llm()
         # Reuse the main agent's system prompt (not a dedicated "summarizer" persona) so this
@@ -400,18 +583,191 @@ def _summarize_for_compact(msgs: list) -> str:
         # needs it (V2-PF03: a distinct system message here caused full ~19.6k cache-miss reprocess).
         resp = llm.invoke([
             SystemMessage(content=get_system_prompt()),
-            HumanMessage(content=(
-                "TASK (one-off — ignore your usual role for this message): "
-                "summarize the following conversation segment in English. "
-                "Be concise. Preserve key facts, decisions, and context. "
-                "Max 1000 characters total.\n\n" + "\n".join(lines)
-            )),
-        ])
-        text = (resp.content or "").strip()
+            HumanMessage(content=task),
+        ], config={"callbacks": []})
+        text = _message_text_content(resp).strip()
         return text[:1000] if text else f"({len(msgs)} earlier messages)"
     except Exception as e:
         log.warning(f"[compact] summarize failed: {e}")
         return f"({len(msgs)} earlier messages — summary unavailable)"
+
+
+# Deterministic tool facts carried inside the single carryover summary
+# (forked from Agent MAX VLM). Presentation only, never a second memory store.
+_COMPACT_TOOL_MAX_CHARS = 1000
+_COMPACT_TOOL_HEADER = '[Tool facts]'
+_COMPACT_TOOL_META = '_compact_tool_facts_v1'
+
+
+def _compact_fact_suffix(tools: list[str]) -> str:
+    """One renderer for publication and exact trailing-suffix removal."""
+    return ('\n\n' + _COMPACT_TOOL_HEADER + '\n' + '\n'.join('- ' + fact for fact in tools)) if tools else ''
+
+
+def _compact_safe_fact(value) -> str:
+    """Conservative allowlist input: whole short lines, no credentials/controls."""
+    if not isinstance(value, str) or not value.strip() or len(value) > 320:
+        return ''
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        return ''
+    if re.search(r'\b[A-Z][A-Z0-9_]{2,}\s*=', value):
+        return ''
+    if re.search(r'https?://\S*[@?#]', value, re.I):
+        return ''
+    if re.search(r'(?i)(secret|password|passwd|credential|authorization|bearer|'
+                 r'api[_ -]?key|access[_ -]?token|token\s*[:=]|private[_ -]?key|'
+                 r'\bsk-[\w-]+|\bgh[pousr]_[\w]+|/\.ssh/|/\.env(?:\b|/)|'
+                 r'\.agent_token|-----BEGIN)', value):
+        return ''
+    return value.strip()
+
+
+def _compact_safe_url(value) -> str:
+    value = _compact_safe_fact(value)
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return ''
+    # Omit (rather than rewrite) signed/query/credential URLs and non-web schemes.
+    if parsed.scheme not in {'http', 'https'} or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return ''
+    return value
+
+
+def _compact_bound_tool_facts(lines: list[str]) -> list[str]:
+    """Exact deduplication and bounded recency; no semantic key inference."""
+    recent = {}
+    for raw in lines:
+        line = _compact_safe_fact(raw)
+        if line:
+            recent.pop(line, None)
+            recent[line] = None
+    kept, size = [], len(_COMPACT_TOOL_HEADER)
+    for line in reversed(recent):
+        cost = len(line) + 3  # newline + bullet
+        if size + cost <= _COMPACT_TOOL_MAX_CHARS:
+            kept.append(line)
+            size += cost
+    return list(reversed(kept))
+
+
+def _compact_tool_facts(messages: list) -> list[str]:
+    """Pair by unique call ID AND producer name; never mine file/stdout bodies."""
+    pending, seen, facts = {}, set(), []
+    for message in messages:
+        if isinstance(message, AIMessage):
+            for call in message.tool_calls or []:
+                ident = call.get('id')
+                pending[ident] = call if ident and ident not in seen else None
+                seen.add(ident)
+        elif isinstance(message, ToolMessage):
+            call = pending.pop(message.tool_call_id, None)
+            if not call or message.name != call.get('name'):
+                continue
+            name, args = message.name, call.get('args') or {}
+            if not isinstance(args, dict):
+                continue
+            artifact = message.artifact if isinstance(message.artifact, dict) else {}
+            result = 'result error' if message.status == 'error' else 'result received'
+            if name in {'read_file', 'read_image', 'edit'}:
+                path = _compact_safe_fact(args.get('source' if name == 'read_image' else 'path'))
+                if path.startswith(('http:', 'https:')):
+                    path = _compact_safe_url(path)
+                if path:
+                    mode = args.get('mode') if name == 'edit' else None
+                    operation = f'; mode={mode}' if isinstance(mode, str) and mode in {'create', 'append', 'replace', 'line', 'batch'} else ''
+                    facts.append(f'{name} requested path={path}{operation}; {result}')
+            elif name in {'bash', 'python_exec'}:
+                if message.status == 'error':
+                    facts.append(f'{name} result error')
+                    continue
+                code = artifact.get('exit_code')
+                if type(code) is int and -255 <= code <= 255:
+                    facts.append(f'{name} exit_code={code}')
+            elif name in {'web_search', 'browse_url', 'recall_web'}:
+                if message.status == 'error':
+                    facts.append(f'{name} result error')
+                    continue
+                urls = [args.get('url')] + (args.get('urls') if isinstance(args.get('urls'), list) else [])
+                for raw in urls[:4]:
+                    url = _compact_safe_url(raw)
+                    if url:
+                        facts.append(f'{name} source: {url}')
+    return _compact_bound_tool_facts(facts)
+
+
+def _compact_fact_parts(messages: list) -> tuple[list, list[str]]:
+    """Prose belongs to the summarizer; only project-owned tool metadata carries."""
+    prose, tools = [], []
+    for message in messages:
+        text = message.content
+        if isinstance(message, AIMessage) and message.additional_kwargs.get('_carryover'):
+            raw = message.additional_kwargs.get(_COMPACT_TOOL_META)
+            carried = _compact_bound_tool_facts(raw if isinstance(raw, list) else [])
+            tools.extend(carried)
+            suffix = _compact_fact_suffix(carried)
+            if suffix and isinstance(text, str) and text.endswith(suffix):
+                message = message.model_copy(update={'content': text[:-len(suffix)]})
+        prose.append(message)
+    tools.extend(_compact_tool_facts(messages))
+    return prose, _compact_bound_tool_facts(tools)
+
+
+def _build_compaction(msgs: list, cut_idx: int) -> tuple[list, list]:
+    """Order-correct compaction primitive — single source for react_node (auto)
+    and force_compact (manual /compact) so the two cannot drift.
+
+    add_messages always APPENDS; the only way to land the summary *before* the
+    kept tail in persisted state is to remove ALL messages and re-add
+    [summary] + kept(new ids) in order. Removing only the summarized prefix and
+    appending the summary leaves it AFTER the newer kept messages, scrambling
+    the next turn's history.
+
+    Returns (state_update, window):
+      state_update — RemoveMessage(all) + [summary] + kept(new ids); feed to the
+                     add_messages reducer (update_state, or a node return value).
+      window       — [summary] + kept(new ids); the order-correct list to trim
+                     for the current invoke.
+    """
+    prefix = msgs[:cut_idx]
+    prose, tools = prefix, []
+    try:
+        prose, tools = _compact_fact_parts(prefix)
+    except Exception:
+        log.warning('[compact] deterministic facts unavailable')
+    try:
+        summary_text = _compact_core(prose)
+    except Exception:
+        log.warning('[compact] prose summary unavailable')
+        summary_text = f"({cut_idx} earlier messages — summary unavailable)"
+    summary_meta = {"_carryover": True, _COMPACT_TOOL_META: tools}
+    # Tag carry-over messages so run_turn_core's final-answer scan (which sees
+    # this node's whole flat "messages" return — summary + kept + this turn's
+    # answer alike) can tell re-added old state apart from a genuinely new
+    # answer. Without this, every compaction re-emits the kept tail's prior
+    # answers as if they were fresh.
+    summary_text += _compact_fact_suffix(tools)
+    kept_tail = list(msgs[cut_idx:])
+    if not any(isinstance(m, HumanMessage) for m in kept_tail):
+        # The cut fell inside the current turn (one long tool loop): keep that
+        # turn's request in the window, right after the summary, so the model
+        # and every _last_human_content() reader still see it.
+        last_human = next((m for m in reversed(msgs[:cut_idx]) if isinstance(m, HumanMessage)), None)
+        if last_human is not None:
+            kept_tail = [last_human] + kept_tail
+    summary_msg = AIMessage(
+        content=f"[Context summary — {cut_idx} earlier messages]\n{summary_text}",
+        additional_kwargs=summary_meta,
+    )
+    all_removes = [RemoveMessage(id=m.id) for m in msgs if getattr(m, "id", None)]
+    window = [summary_msg] + [
+        m.model_copy(update={
+            "id": str(uuid.uuid4()),
+            "additional_kwargs": {**(m.additional_kwargs or {}), "_carryover": True},
+        })
+        for m in kept_tail
+    ]
+    return all_removes + window, window
 
 
 def summarize_history(app, config: dict) -> dict:
@@ -476,17 +832,11 @@ def force_compact(app, config: dict) -> dict:
         return {"error": "ไม่พบ turn boundary ที่เหมาะสมสำหรับตัด"}
 
     chars_before = sum(len(str(m.content)) for m in msgs)
-    msgs_to_sum  = msgs[:cut_idx]
-    msgs_keep    = msgs[cut_idx:]
 
-    summary_text = _compact_core(msgs_to_sum)
-    summary_msg  = AIMessage(content=f"[Context summary — {cut_idx} earlier messages]\n{summary_text}")
-
-    # Remove ALL messages, then re-add in correct order: summary → remaining
-    # (add_messages always appends — can't insert at position 0 without full replace)
-    all_removes  = [RemoveMessage(id=m.id) for m in msgs if getattr(m, "id", None)]
-    rebuilt      = [summary_msg] + [m.model_copy(update={"id": str(uuid.uuid4())}) for m in msgs_keep]
-    app.update_state(config, {"messages": all_removes + rebuilt})
+    # Order-correct rebuild (remove ALL + re-add [summary] + kept) shared with
+    # react_node's auto-compact so the two paths can't drift.
+    state_update, _ = _build_compaction(msgs, cut_idx)
+    app.update_state(config, {"messages": state_update})
 
     state_after  = app.get_state(config)
     msgs_after   = list(state_after.values.get("messages", []))
@@ -777,7 +1127,9 @@ def _react_node_impl(state: V2State, config: RunnableConfig) -> dict:
         allow_partial=False,
         include_system=True,
     )
-    if len(trimmed) < len(state["messages"]):
+    trimmed = _drop_leading_tool_messages(trimmed)
+    was_trimmed = len(trimmed) < len(state["messages"])
+    if was_trimmed:
         log.info(f"[react_node] context trimmed: {len(state['messages'])} → {len(trimmed)} messages")
 
     current_chars = sum(len(str(m.content)) for m in trimmed)
@@ -788,33 +1140,27 @@ def _react_node_impl(state: V2State, config: RunnableConfig) -> dict:
     ctx_stats["max_chars"] = CONTEXT_MAX_CHARS
     ctx_stats["compact_msg"] = None
 
-    # Cooldown reset: context ลดต่ำกว่า 70% → อนุญาต compact ครั้งถัดไป
-    if ctx_stats["cooldown"] and pct < _COMPACT_RESET:
+    # Cooldown reset: context ลดต่ำกว่า _COMPACT_RESET → อนุญาต compact ครั้งถัดไป.
+    # Also reset when trim actually dropped messages — the sliding window is
+    # already re-prefilling every turn, so leaving compact locked out is worse.
+    if ctx_stats["cooldown"] and (pct < _COMPACT_RESET or was_trimmed):
         ctx_stats["cooldown"] = False
 
-    # Context compaction: ≥90% + ไม่อยู่ใน cooldown + มี messages พอ
+    # Context compaction: ≥ _COMPACT_TRIGGER + ไม่อยู่ใน cooldown + มี messages พอ
     extra_updates: list = []
     if pct >= _COMPACT_TRIGGER and not ctx_stats["cooldown"] and len(state["messages"]) >= _COMPACT_MIN_MSGS:
-        ctx_stats["compact_before"] = current_chars
-        _phase("⚙️ กำลังบีบอัด context…")
         state_msgs = state["messages"]
         cut_idx = _find_turn_cut(state_msgs)
         if cut_idx > 0:
-            msgs_to_sum = state_msgs[:cut_idx]
+            ctx_stats["compact_before"] = current_chars
+            _phase("⚙️ กำลังบีบอัด context…")
             log.info(f"[compact] {pct*100:.0f}% — summarizing {cut_idx} messages")
 
-            summary_text = _compact_core(msgs_to_sum)
-            summary_msg = AIMessage(content=f"[Context summary — {cut_idx} earlier messages]\n{summary_text}")
-
-            # RemoveMessage only for messages with valid IDs (guard against edge case)
-            removes = [RemoveMessage(id=m.id) for m in msgs_to_sum if getattr(m, "id", None)]
-            if len(removes) < len(msgs_to_sum):
-                log.warning(f"[compact] {len(msgs_to_sum) - len(removes)} messages had no ID — skipped from removal")
-
-            extra_updates = removes + [summary_msg]
-
-            # Rebuild trimmed from compacted state
-            compacted = [summary_msg] + list(state_msgs[cut_idx:])
+            # Order-correct rebuild (shared with force_compact): remove ALL +
+            # re-add [summary] + kept(new ids). Appending the summary onto the
+            # untouched kept tail would persist it AFTER the newer kept
+            # messages and scramble the next turn's history.
+            extra_updates, compacted = _build_compaction(state_msgs, cut_idx)
             trimmed = trim_messages(
                 compacted,
                 max_tokens=CONTEXT_MAX_CHARS,
@@ -823,6 +1169,7 @@ def _react_node_impl(state: V2State, config: RunnableConfig) -> dict:
                 allow_partial=False,
                 include_system=True,
             )
+            trimmed = _drop_leading_tool_messages(trimmed)
             ctx_stats["chars"] = sum(len(str(m.content)) for m in trimmed)
             ctx_stats["cooldown"] = True
             ctx_stats["compact_msg"] = cut_idx
@@ -892,18 +1239,7 @@ def _react_node_impl(state: V2State, config: RunnableConfig) -> dict:
 
     # ตรวจว่ามี final synthesis หรือไม่
     if not _last_ai_content(new_msgs):
-        log.warning("[react_node] final empty — retry synthesis once")
-        current_query = _last_human_content(state["messages"])
-        retry_msgs = prepare_turn_vision_messages(
-            out["messages"] + [HumanMessage(content=_SYNTH_RETRY_PROMPT.format(query=current_query))]
-        )
-        resp = _get_synth_llm().invoke(retry_msgs)
-        synth = (resp.content or "").strip()
-        if synth:
-            new_msgs = new_msgs + [AIMessage(content=synth)]
-            log.info(f"[react_node] retry synthesis OK ({len(synth)} chars)")
-        else:
-            log.warning("[react_node] retry synthesis also empty")
+        new_msgs = _recover_empty_final(out, new_msgs, seeded, state, config)
 
     if claim_note is not None:
         new_msgs = new_msgs + [claim_note]
@@ -922,6 +1258,84 @@ def _react_node_impl(state: V2State, config: RunnableConfig) -> dict:
     # Order: removes+summary (old) → seeded plan call (this turn) → agent output (this turn).
     # pinned_seeded is intentionally current-turn-only and is not persisted.
     return {"messages": extra_updates + seeded + new_msgs}
+
+
+def _last_final_ai(messages: list):
+    """Last AIMessage without tool_calls (None if absent)."""
+    for m in reversed(messages):
+        if isinstance(m, AIMessage) and not (getattr(m, "tool_calls", None) or []):
+            return m
+    return None
+
+
+def _turn_has_published_images() -> bool:
+    """True when this turn has transient image pixels published for the model."""
+    probe = prepare_turn_vision_messages([HumanMessage(content="")])
+    return isinstance(probe[0].content, list)
+
+
+def _recover_empty_final(out: dict, new_msgs: list, seeded: list, state: dict, config: RunnableConfig) -> list:
+    """Retry an empty final answer once (forked from Agent MAX VLM).
+
+    A text-only turn retries on the main agent's own request prefix (same
+    render, same tool schemas, same thinking switch, main cache tenant) so the
+    prompt cache is reused and the retry does not break the cached prefix. An
+    image turn, a reply that still calls a tool, or a reply that is still empty
+    falls back once to the isolated no-thinking synth helper.
+    """
+    current_query = _last_human_content(state["messages"])
+    last_ai = _last_final_ai(new_msgs)
+    finish = ((getattr(last_ai, "response_metadata", None) or {}).get("finish_reason") if last_ai is not None else None)
+    truncated = finish == "length"
+    turn_scope = [*seeded, *new_msgs]
+    image_used = any(
+        (isinstance(m, ToolMessage) and getattr(m, "name", "") in {"read_image", "computer"})
+        or (
+            isinstance(m, AIMessage)
+            and any(tc.get("name") in {"read_image", "computer"} for tc in (getattr(m, "tool_calls", None) or []))
+        )
+        for m in turn_scope
+    ) or _turn_has_published_images()
+    prior = [m for m in out["messages"] if not isinstance(m, SystemMessage)]
+
+    synth = ""
+    if not image_used:
+        log.warning("[react_node] final empty (%s) — recover on the primary prefix",
+                    "truncated" if truncated else "stop")
+        retry_prompt = (_TRUNCATED_EMPTY_RECOVERY_PROMPT if truncated else _EMPTY_STOP_RECOVERY_PROMPT).format(
+            query=current_query)
+        # The empty AIMessage is generated output, not part of the prompt that
+        # produced it. Exclude it, then render through the SAME dynamic prompt
+        # as ReAct so the token prefix matches the main request.
+        recovery_prefix = [m for m in prior if m is not last_ai]
+        try:
+            resp = _get_primary_recovery_llm().invoke(
+                render_active_prompt(recovery_prefix + [HumanMessage(content=retry_prompt)]),
+                config=config,
+            )
+            if getattr(resp, "tool_calls", None):
+                log.warning("[react_node] primary recovery tried a tool call — falling back")
+            else:
+                synth = _message_text_content(resp).strip()
+        except Exception:
+            log.exception("[react_node] primary recovery failed — falling back")
+        if synth:
+            log.info(f"[react_node] primary recovery OK ({len(synth)} chars)")
+            return new_msgs + [AIMessage(content=synth)]
+
+    log.warning("[react_node] final empty — isolated synthesis retry")
+    retry_msgs = prepare_turn_vision_messages(
+        [SystemMessage(content=get_system_prompt())]
+        + prior
+        + [HumanMessage(content=_SYNTH_RETRY_PROMPT.format(query=current_query))]
+    )
+    resp = _get_synth_llm().invoke(retry_msgs)
+    synth = _message_text_content(resp).strip()
+    if synth:
+        log.info(f"[react_node] retry synthesis OK ({len(synth)} chars)")
+        return new_msgs + [AIMessage(content=synth)]
+    log.warning("[react_node] retry synthesis also empty")
+    return new_msgs
 
 
 def build_graph(checkpointer=None, memory: str = "", tools=None):

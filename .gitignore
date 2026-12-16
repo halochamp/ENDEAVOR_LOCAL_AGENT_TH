@@ -8,6 +8,8 @@ venv/
 
 # Cython build artifacts
 *.c
+# Hand-written C source for the SSD Stream reader (not a Cython artifact).
+!scripts/qwen4_qio.c
 build/
 *.so
 

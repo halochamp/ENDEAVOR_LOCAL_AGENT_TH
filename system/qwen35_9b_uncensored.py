@@ -1,4 +1,4 @@
-"""Main system prompt for Qwen3.6 35B (unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit).
+"""Main system prompt for Qwen3.5 9B Uncensored (TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4).
 
 Started as a byte-identical copy of the shared TH prompt; tune this file for this model only.
 See system/__init__.py for how the active model's file is chosen.

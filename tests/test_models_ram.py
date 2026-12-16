@@ -1,4 +1,4 @@
-"""Every model the Model page lists has a MEASURED RAM figure (none shows "not measured"): the 35B AR figure was measured 2026-11-22."""
+"""The Model page's RAM figures are measured ones only; a model with no measurement shows no figure."""
 from __future__ import annotations
 
 import importlib.util
@@ -16,17 +16,20 @@ SPEC.loader.exec_module(models)
 
 
 class RamTableTests(unittest.TestCase):
-    def test_every_listed_model_has_a_measured_figure(self) -> None:
-        self.assertEqual(set(models.RAM_GB), set(config.MODEL_CHOICES))
+    def test_every_figure_belongs_to_a_listed_model(self) -> None:
+        self.assertLessEqual(set(models.RAM_GB), set(config.MODEL_CHOICES))
+        self.assertLessEqual(set(models.RAM_NOTES), set(models.RAM_GB))
         for repo, gib in models.RAM_GB.items():
             self.assertGreater(gib, 1.0, repo)
 
-    def test_the_35b_ar_figure_is_the_measured_one_with_its_note(self) -> None:
-        repo = "unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit"
-        self.assertAlmostEqual(models.RAM_GB[repo], 23.0, delta=0.5)      # 22.95 GiB peak at 4.7k tokens, measured
-        self.assertGreater(models.RAM_GB[repo], models.RAM_GB["Qwen/Qwen3-14B-MLX-4bit"])
-        self.assertIn("AR", models.RAM_NOTES[repo])
-        self.assertIn("4.7k", models.RAM_NOTES[repo])
+    def test_the_27b_figure_is_the_measured_one(self) -> None:
+        self.assertAlmostEqual(models.RAM_GB["mlx-community/Qwen3.8-27B-4bit"], 31.8, delta=0.1)
+
+    def test_a_model_without_a_measurement_shows_no_figure(self) -> None:
+        unmeasured = [m for m in models.models() if m["id"] not in models.RAM_GB]
+        for model in unmeasured:
+            self.assertIsNone(model["ram_gb"], model["id"])
+            self.assertEqual(model["ram_note"], "", model["id"])
 
 
 if __name__ == "__main__":

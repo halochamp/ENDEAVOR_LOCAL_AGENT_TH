@@ -719,6 +719,13 @@ def run_turn_core(
                 msgs = update.get("messages", []) if isinstance(update, dict) else []
                 for m in msgs:
                     if isinstance(m, AIMessage):
+                        # A compaction returns the summary + re-added kept
+                        # tail (prior turns' own answers, new ids) in this SAME
+                        # flat "messages" update alongside this turn's answer.
+                        # They are tagged _carryover (graph._build_compaction);
+                        # skip them so they are not re-emitted as a new answer.
+                        if (m.additional_kwargs or {}).get("_carryover"):
+                            continue
                         if not (getattr(m, "tool_calls", None) or []) and (m.content or "").strip():
                             final = _clean_final(m.content)
                             if on_final:

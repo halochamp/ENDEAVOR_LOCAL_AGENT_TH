@@ -51,13 +51,13 @@ class SystemPromptsTest(unittest.TestCase):
         self.assertIs(react.SYSTEM, system.system_prompt_for(None))
 
     def test_active_model_prompt_is_selected_at_build_time(self) -> None:
-        model = "mlx-community/Qwen3.5-2B-OptiQ-4bit"
-        module = sys.modules.get("system.qwen35_2b") or __import__("system.qwen35_2b", fromlist=["SYSTEM"])
-        marker = module.SYSTEM + "\n[2B-ONLY MARKER]"
+        model = "mlx-community/Qwen4-35B-A3B-4bit"
+        module = sys.modules.get("system.qwen4_35b") or __import__("system.qwen4_35b", fromlist=["SYSTEM"])
+        marker = module.SYSTEM + "\n[QWEN4-ONLY MARKER]"
         with patch.object(module, "SYSTEM", marker), patch.object(config, "get_model", lambda: model):
-            self.assertTrue(react._active_system_template().endswith("[2B-ONLY MARKER]"))
-        with patch.object(config, "get_model", lambda: "mlx-community/Qwen3.5-9B-4bit"):
-            self.assertNotIn("[2B-ONLY MARKER]", react._active_system_template())
+            self.assertTrue(react._active_system_template().endswith("[QWEN4-ONLY MARKER]"))
+        with patch.object(config, "get_model", lambda: config.DEFAULT_MODEL):
+            self.assertNotIn("[QWEN4-ONLY MARKER]", react._active_system_template())
 
     def test_explicit_react_system_override_still_wins(self) -> None:
         with patch.object(react, "SYSTEM", "OVERRIDE"):
@@ -70,9 +70,9 @@ class SystemPromptsTest(unittest.TestCase):
             code = textwrap.dedent("""
                 import sys; sys.path.insert(0, ".")
                 import system
-                M = "mlx-community/Qwen3.5-2B-OptiQ-4bit"
+                M = "mlx-community/Qwen4-35B-A3B-4bit"
                 system.system_prompt_for(M)
-                f = "system/qwen35_2b.py"; text = open(f, encoding="utf-8").read()
+                f = "system/qwen4_35b.py"; text = open(f, encoding="utf-8").read()
                 open(f, "w", encoding="utf-8").write(text.replace("You are Endeavor", "You are Endeavor [EDITED]", 1))
                 stale = "[EDITED]" in system.system_prompt_for(M)
                 reloaded = system.reload_prompts()
@@ -82,7 +82,7 @@ class SystemPromptsTest(unittest.TestCase):
             """)
             out = subprocess.run([sys.executable, "-I", "-c", code], cwd=tmp, capture_output=True, text=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertEqual(out.stdout.split(), ["False", "True", "['qwen35_2b']", "system/qwen35_2b.py", "12"])
+            self.assertEqual(out.stdout.split(), ["False", "True", "['qwen4_35b']", "system/qwen4_35b.py", "12"])
 
 
 if __name__ == "__main__":

@@ -88,24 +88,24 @@ def apply() -> bool:
     original_cold = BatchGenerator._build_apc_meta_for_cold
     original_mixed = getattr(BatchGenerator, "_build_mixed_prompt_batch", None)
 
-    def patched_hash(self, prompt_kwargs):
-        return original_hash(self, _apc_hash_kwargs(prompt_kwargs))
+    def patched_hash(self, prompt_kwargs, *args, **kwargs):
+        return original_hash(self, _apc_hash_kwargs(prompt_kwargs), *args, **kwargs)
 
-    def patched_pick(self, sequence):
+    def patched_pick(self, sequence, *args, **kwargs):
         try:
             tenant = sequence[3].get("_apc_tenant") if sequence[3] else None
         except (IndexError, AttributeError, TypeError):
             tenant = None
         if is_background_tenant(tenant):
             return None
-        return original_pick(self, sequence)
+        return original_pick(self, sequence, *args, **kwargs)
 
-    def patched_cold(self, input_ids_list, prompt_kwargs_list):
-        meta = original_cold(self, input_ids_list, prompt_kwargs_list)
+    def patched_cold(self, input_ids_list, prompt_kwargs_list, *args, **kwargs):
+        meta = original_cold(self, input_ids_list, prompt_kwargs_list, *args, **kwargs)
         return _mask_background_meta(meta, prompt_kwargs_list)
 
-    def patched_mixed(self, sequences):
-        batch = original_mixed(self, sequences)
+    def patched_mixed(self, sequences, *args, **kwargs):
+        batch = original_mixed(self, sequences, *args, **kwargs)
         if batch is None:
             return None
         prompt_kwargs_list = [sequence[3] if len(sequence) > 3 else None for sequence in sequences or []]

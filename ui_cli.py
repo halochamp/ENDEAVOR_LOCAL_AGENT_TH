@@ -412,7 +412,7 @@ def print_edit_access_menu(state: dict) -> None:
 
 
 def print_runtime_settings_menu(settings: dict) -> None:
-    model = str(settings.get("model") or "")
+    model = str(settings.get("selected") or settings.get("model") or "")
     model_label = next(
         (str(item.get("label") or item.get("value") or "")
          for item in settings.get("model_options", [])

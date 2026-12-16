@@ -72,7 +72,7 @@ class ModelRegistryTests(unittest.TestCase):
             self.assertNotIn(spec.repo_id, launcher)
             self.assertNotIn(spec.repo_id, template_patch)
         self.assertIn("get_native_apc_contract(owner_model)", launcher)
-        self.assertIn("apply_policy(apc_contract.template_policy)", launcher)
+        self.assertIn("apply_policy(policy, target_snapshot)", launcher)
 
     def test_native_apc_contract_fails_closed_on_wrong_capacity(self):
         payload = {
@@ -118,13 +118,15 @@ class ModelRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ModelRegistryError, "template_policy"):
             self._load_payload(payload)
 
-    def test_default_is_qwen35_9b_and_2b_stays_selectable(self):
-        self.assertEqual(REGISTRY.default_model, "mlx-community/Qwen3.5-9B-4bit")
-        self.assertEqual(config.DEFAULT_MODEL, "mlx-community/Qwen3.5-9B-4bit")
+    def test_default_is_the_uncensored_9b_and_flash_next_is_absent(self):
+        default = "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4"
+        self.assertEqual(REGISTRY.default_model, default)
+        self.assertEqual(config.DEFAULT_MODEL, default)
         self.assertEqual(REGISTRY.role("default").repo_id, REGISTRY.default_model)
-        light = REGISTRY.role("light")
-        self.assertEqual(light.repo_id, "mlx-community/Qwen3.5-2B-OptiQ-4bit")
-        self.assertTrue(light.selectable)
+        self.assertEqual(len(REGISTRY.selectable_models), 4)
+        for spec in REGISTRY.selectable_models:
+            self.assertNotIn("flash", spec.repo_id.lower())
+        self.assertEqual(REGISTRY.role("next_generation").repo_id, "mlx-community/Qwen4-35B-A3B-4bit")
 
     def test_qwen38_27b_declares_native_preserve_and_a_memory_cap(self):
         spec = REGISTRY.get("mlx-community/Qwen3.8-27B-4bit")
