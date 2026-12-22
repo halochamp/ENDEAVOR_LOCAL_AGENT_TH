@@ -4,10 +4,9 @@
 
 """config.py — ENDEAVOR_AGENT_V2 configuration
 
-Models (same list as Agent MAX VLM, without Qwen3.8 Flash-Next), served by
+Models served by
 mlx_vlm.server @ :8085. Each model has one or more slots in model_slots.json:
 default: TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4 (AR)
-balanced VLM: mlx-community/Qwen3.8-27B-4bit (AR, DFlash2)
 high-quality VLM: froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit (AR, SSD Stream)
 next generation VLM: mlx-community/Qwen4-35B-A3B-4bit (AR, SSD Stream; mlx-vlm 0.8.4 env)
 สลับด้วย shared runtime config หรือ env var — ไม่ต้องแก้ code
@@ -41,11 +40,9 @@ _DEFAULT_SERVER_PORT = 8085
 _SHARED_MAX_TEST_PORT = 8085
 _DEFAULT_URL = f"http://localhost:{_DEFAULT_SERVER_PORT}/v1"
 _DEFAULT_MODEL_SPEC = REGISTRY.role("default")
-_BALANCED_MODEL_SPEC = REGISTRY.role("balanced")
 _HIGH_QUALITY_MODEL_SPEC = REGISTRY.role("high_quality")
 _NEXT_GENERATION_MODEL_SPEC = REGISTRY.role("next_generation")
 DEFAULT_MODEL = REGISTRY.default_model
-BALANCED_VLM_MODEL = _BALANCED_MODEL_SPEC.repo_id
 HIGH_QUALITY_MODEL = _HIGH_QUALITY_MODEL_SPEC.repo_id
 NEXT_GENERATION_MODEL = _NEXT_GENERATION_MODEL_SPEC.repo_id
 LOW_RAM_WARNING_BYTES = int((_HIGH_QUALITY_MODEL_SPEC.ram_warning_below_gib or 0) * 1024**3)
@@ -84,7 +81,7 @@ APC_BACKGROUND_TENANT = os.getenv("V2_APC_BACKGROUND_TENANT", "endeavor-th-backg
 # :8085) without taking process/model ownership from MAX VLM.
 MODEL_CHOICES = tuple(spec.repo_id for spec in REGISTRY.selectable_models)
 MODEL_LABELS = {spec.repo_id: spec.label for spec in REGISTRY.selectable_models}
-# A slot is one way of serving a model (AR, DFlash2, SSD Stream). The owner picks
+# A slot is one way of serving a model (AR, SSD Stream). The owner picks
 # a slot; ``model`` stays the slot's target repo for everything that keys on it.
 _SLOT_REGISTRY = model_slots.REGISTRY
 SLOT_CHOICES = tuple(
@@ -152,6 +149,8 @@ THINKING_BUDGET_LEVELS = (
     ("Max", 4096),
 )
 _THINKING_BUDGET_VALUES = frozenset(value for _label, value in THINKING_BUDGET_LEVELS)
+# Reasoning level name (slot ``runtime.reasoning_efforts``) -> label of the matching budget above.
+_EFFORT_LABELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "xhigh", "max": "Max"}
 # Versioned owner state distinguishes old Max=2048 from new xhigh=2048.
 _THINKING_PRESET_VERSION = 2
 _LEGACY_THINKING_BUDGETS = {1536: 2048, 2048: 4096}
@@ -278,6 +277,8 @@ def _read_runtime_settings_file() -> dict | None:
         # Files written before slots existed carry only the model: use its AR slot.
         slot_id = _stored_slot_id(payload.get("slot_id"), model)
         standalone_slot_id = _stored_slot_id(payload.get("standalone_slot_id"), standalone_model)
+        if mode == "standalone":
+            budget = fit_thinking_budget(budget, slot_id)
     except (TypeError, ValueError):
         return None
     return _runtime_payload(
@@ -427,12 +428,52 @@ def get_thinking_budget() -> int:
     return _current_thinking_budget
 
 
+def _slot_efforts(slot_id: str | None) -> list[str]:
+    """The level names a slot's model knows, or [] for a model steered by the token budget alone."""
+    if slot_id is None:
+        return []
+    try:
+        return list(model_slots.get_slot(slot_id).runtime.get("reasoning_efforts") or [])
+    except model_slots.ModelSlotError:
+        return []
+
+
+def get_thinking_levels(slot_id: str | None = None) -> tuple[tuple[str, int], ...]:
+    """(label, budget) choices of a slot (default: the selected one); Qwen4 has only Low / High / xhigh."""
+    labels = {_EFFORT_LABELS[effort] for effort in _slot_efforts(slot_id or get_slot_id()) if effort != "off"}
+    return tuple(level for level in THINKING_BUDGET_LEVELS if not labels or level[0] in labels)
+
+
+def fit_thinking_budget(thinking_budget: int, slot_id: str | None = None) -> int:
+    """A known budget the slot has no level for becomes the next level up (Medium -> High), or its highest (Max -> xhigh)."""
+    values = [value for _label, value in get_thinking_levels(slot_id)]
+    if thinking_budget in values or thinking_budget not in _THINKING_BUDGET_VALUES:
+        return thinking_budget
+    return next((value for value in values if value > thinking_budget), values[-1])
+
+
+def get_reasoning_effort() -> str | None:
+    """The level name to send for the selected slot, None when its model has no such setting.
+
+    Where a model has levels, the level is text at the START of its prompt: another level is another cached prefix."""
+    if not _slot_efforts(get_slot_id()):
+        return None
+    label = get_thinking_budget_label(fit_thinking_budget(get_thinking_budget()))
+    return next((effort for effort, name in _EFFORT_LABELS.items() if name == label), None)
+
+
 def get_thinking_budget_label(thinking_budget: int | None = None) -> str:
     value = get_thinking_budget() if thinking_budget is None else int(thinking_budget)
     for label, candidate in THINKING_BUDGET_LEVELS:
         if candidate == value:
             return label
     return str(value)
+
+
+def get_thinking_text() -> str:
+    """The current choice for people: "High" where the model takes the level by name, else "High · 1024" (tokens)."""
+    label = get_thinking_budget_label()
+    return label if get_reasoning_effort() else f"{label} · {get_thinking_budget()}"
 
 
 def get_runtime_settings() -> dict:
@@ -473,8 +514,9 @@ def get_runtime_settings() -> dict:
             for mode in SERVER_MODES
         ],
         "thinking_options": [
-            {"label": label, "value": value}
-            for label, value in THINKING_BUDGET_LEVELS
+            # named: the model gets the level by name (Qwen4), so the menus show the name without a token number
+            {"label": label, "value": value, **({"named": True} if _slot_efforts(get_slot_id()) else {})}
+            for label, value in get_thinking_levels()
         ],
     }
 
@@ -499,6 +541,8 @@ def set_runtime_settings(
     server_mode = get_server_mode() if server_mode is None else str(server_mode or "").strip()
     server_port = get_server_port() if server_port is None else _validate_server_port(server_port)
     _validate_runtime_values(model, thinking_budget, server_mode, server_port)
+    if server_mode == "standalone":
+        thinking_budget = fit_thinking_budget(thinking_budget, slot_id)
     with _runtime_settings_lock:
         old_model = _current_model
         old_slot_id = _current_slot_id

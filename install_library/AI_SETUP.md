@@ -18,17 +18,17 @@ the verification checks — each step gates the next.
 ```bash
 uname -s   # must be "Darwin"
 uname -m   # must be "arm64"
-sysctl hw.memsize   # informational only; default is Qwen3.5-9B Uncensored (fits 16GB); 27B/35B are optional
+sysctl hw.memsize   # informational only; default is Qwen3.5-9B Uncensored (fits 16GB); 35B models are optional
 command -v conda    # must exist — if missing, tell user to install Miniforge:
                      # https://github.com/conda-forge/miniforge
 ```
 
 If the platform/Python/conda checks fail, stop and explain what's missing. RAM does not
 block installation: `TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4` (fits a
-16 GB Mac) is the default, `mlx-community/Qwen3.8-27B-4bit` is the larger VLM (warn below 20 GB),
+16 GB Mac) is the default,
 and the 35B MoE choices are `froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit` and
 `mlx-community/Qwen4-35B-A3B-4bit`. If the user explicitly selects a 35B AR slot on a Mac below
-24 GB (or Qwen3.8-27B below 20 GB), warn that download/load may use substantial disk/RAM/swap;
+24 GB, warn that download/load may use substantial disk/RAM/swap;
 the 35B SSD Stream slots read experts from disk and do not warn;
 continue only after the user confirms, because the warning is advisory rather than a hard block.
 
@@ -43,8 +43,8 @@ This script:
 - installs the hash-locked dependencies in `install_library/requirements.txt`
 - attempts to install the optional Playwright Chromium browser (the agent still installs if this download fails)
 - copies `.env.example` → `.env` if `.env` doesn't exist yet
-- does **not** pre-download all model choices: Qwen3.5-9B Uncensored is the default; Qwen3.8-27B, Qwen3.6-35B Heretic and Qwen4-35B are fetched only when the user actually selects/starts them
-- does **not** create the separate `mlx-vlm` 0.8.4 environment that Qwen4-35B needs. To use Qwen4, create a conda env named `mlx_vlm084` (Python 3.11) with the same requirements plus `mlx-vlm==0.8.4`, or point `V2_MLX_VLM084_SERVER_PYTHON` at that env's Python. SSD Stream compiles a small reader with `clang` on first use (`xcode-select --install`) and falls back to Python if clang is missing
+- does **not** pre-download all model choices: Qwen3.5-9B Uncensored is the default; Qwen3.6-35B Heretic and Qwen4-35B are fetched only when the user actually selects/starts them
+- creates/reuses the separate conda env `mlx_vlm084` (`mlx-vlm==0.8.4`) that Qwen4-35B needs; to use another one, point `V2_MLX_VLM084_SERVER_PYTHON` at that env's Python. SSD Stream compiles a small reader with `clang` on first use (`xcode-select --install`) and falls back to Python if clang is missing
 
 Safe to re-run — it skips steps that are already done (existing env, satisfied pip
 versions, already-downloaded chromium).
@@ -136,7 +136,7 @@ so generic custom clients are not forced to consume desktop-only status frames. 
 | `[error] ไม่พบ conda` | Miniforge not installed | install Miniforge, restart shell |
 | install.sh exits at `[1/6]` | not Apple Silicon / not macOS | this project requires M1+ Mac |
 | agent says model offline | Standalone owner failed to start, or Shared MAX server is offline/wrong port | check Settings / `python model_runtime.py status`; Shared MAX must already be running |
-| out of memory / swap thrashing | selected model is too large for available memory | Qwen3.5-9B Uncensored is the fresh default and fits a 16GB Mac; for a 35B model on a smaller Mac pick its SSD Stream slot; Qwen3.8-27B and the 35B AR slots are optional larger choices |
+| out of memory / swap thrashing | selected model is too large for available memory | Qwen3.5-9B Uncensored is the fresh default and fits a 16GB Mac; for a 35B model on a smaller Mac pick its SSD Stream slot; the 35B AR slots are optional larger choices |
 | `playwright install chromium` fails | network/proxy issue | retry; required only for rendered table extraction in `browse_url` and interactive `browser_use` |
 | Thai text broken on plot (squares / floating vowels) | pyobjc not installed correctly | run `python -c "import Quartz, CoreText"` in the mlx env — if it fails, re-run `pip install pyobjc-framework-Quartz pyobjc-framework-CoreText` |
 | Thai text OK but font looks wrong | Thonburi missing or wrong font picked | install Noto Sans Thai via `brew install --cask font-noto-sans-thai` and rebuild font cache |
@@ -191,8 +191,8 @@ remains TH-owned, and lifecycle/model controls cannot mutate MAX. Returning to S
 restores TH's previous standalone model instead of keeping MAX's shared model. The paired
 `V2_MODEL` + non-default `MLX_BASE_URL` environment override remains the advanced
 custom-backend path and locks runtime selection. The selector lists slots from
-`model_slots.json` (a model plus how it runs: AR, SSD Stream, or DFlash2 for 27B).
-Qwen3.5-9B Uncensored is the default and fits 16GB Macs; Qwen3.8-27B, Qwen3.6-35B Heretic and
+`model_slots.json` (a model plus how it runs: AR or SSD Stream).
+Qwen3.5-9B Uncensored is the default and fits 16GB Macs; Qwen3.6-35B Heretic and
 Qwen4-35B are the higher-quality options. The model server needs mlx-vlm >= 0.7.10: the installer
 pins it, and the owned launcher refuses an older release (set `V2_MODEL_SERVER_PYTHON` to point the
 server at another environment). Qwen4 slots run under mlx-vlm 0.8.4 (`mlx_vlm084` env or
@@ -230,7 +230,7 @@ instead of re-reading the whole README:
 |---|---|
 | "ใช้งานยังไง" / how do I start | Open CLI or the desktop app; TH manages its Standalone model server automatically. Shared MAX requires MAX VLM's test server to already be running |
 | "model offline" / agent ขึ้น offline | Check Settings or `python model_runtime.py status`; in Shared MAX, recover MAX VLM separately |
-| "เปลี่ยนโมเดล/port" / change model or port | ใช้ the desktop app Settings หรือ CLI `menu` → Model / Think Budget / Port; ทั้งคู่เขียน owner config เดียวกัน. Standalone เปลี่ยน model/port ได้เอง, Shared MAX ล็อก model ตาม MAX และ CLI เปลี่ยนได้เฉพาะ shared test-server port หลัง verify MAX server. Qwen3.5-9B Uncensored เป็น default, Qwen3.8-27B เป็นตัวกลาง, Qwen3.6-35B Heretic และ Qwen4-35B เป็นตัวคุณภาพสูง (มี slot SSD Stream สำหรับ RAM น้อย) |
+| "เปลี่ยนโมเดล/port" / change model or port | ใช้ the desktop app Settings หรือ CLI `menu` → Model / Think Budget / Port; ทั้งคู่เขียน owner config เดียวกัน. Standalone เปลี่ยน model/port ได้เอง, Shared MAX ล็อก model ตาม MAX และ CLI เปลี่ยนได้เฉพาะ shared test-server port หลัง verify MAX server. Qwen3.5-9B Uncensored เป็น default, Qwen3.6-35B Heretic และ Qwen4-35B เป็นตัวคุณภาพสูง (มี slot SSD Stream สำหรับ RAM น้อย) |
 | "port ถูกใช้อยู่" / port in use | Choose another Standalone port, or stop only the TH-owned server. A foreign/MAX listener is never killed automatically |
 | "เซฟไฟล์ไว้ไหน" / where are my files | `workspace/` — agent can only write there |
 | "ลืม conversation เก่า" / load old chat | `/history` in CLI, or use History in the desktop app (loads from `logs/history.db`) |

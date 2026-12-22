@@ -21,7 +21,6 @@ _QWEN3_TEMPLATE = "\n".join((
 _HERETIC_TEMPLATE = (
     patcher._HERETIC_UPSTREAM_CONDITION + "\n" + patcher._QWEN36_GENERATION_PROMPT_ANCHOR
 )
-_NATIVE_TEMPLATE = patcher._NATIVE_STABLE_CONDITION + "\n" + patcher._QWEN35_TOOL_PREDICATE
 _QWEN4_TEMPLATE = "\n".join((
     patcher._QWEN4_PRESERVE_DEFAULT,
     "'reasoning_content' in message",
@@ -87,12 +86,10 @@ class APCTemplatePatchTests(unittest.TestCase):
         self.assertIn(patcher._QWEN36_REQUIRED_TOOL_CHOICE_MARKER, rendered)
         self.assertEqual(patcher.patch_qwen36_heretic_template_text(rendered), rendered)
 
-    def test_native_and_qwen4_policies_lock_preserve_thinking(self):
-        for policy, template in (("native_preserve", _NATIVE_TEMPLATE), ("qwen4_native", _QWEN4_TEMPLATE)):
-            with self.subTest(policy=policy):
-                captured = self._exercise(policy, template)
-                self.assertTrue(captured["preserve_thinking"])
-                self.assertNotIn("chat_template", captured)
+    def test_qwen4_policy_locks_preserve_thinking(self):
+        captured = self._exercise("qwen4_native", _QWEN4_TEMPLATE)
+        self.assertTrue(captured["preserve_thinking"])
+        self.assertNotIn("chat_template", captured)
 
     def test_already_patched_is_idempotent(self):
         mlx, prompt_utils = self._fake_prompt_utils(lambda *a, **k: "ok")
@@ -109,7 +106,6 @@ class APCTemplatePatchTests(unittest.TestCase):
             "qwen35_tool_call": patcher._QWEN35_TOOL_PREDICATE,
             "qwen3_tool_call": patcher._QWEN3_TOOL_TAG,
             "qwen36_heretic_tool_call": patcher._HERETIC_UPSTREAM_CONDITION,
-            "native_preserve": patcher._QWEN35_TOOL_PREDICATE,
             "qwen4_native": "plain template",
         }
         with patch.dict(sys.modules, {"mlx_vlm": mlx, "mlx_vlm.prompt_utils": prompt_utils}):

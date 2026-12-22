@@ -1,9 +1,9 @@
 # ENDEAVOR_LOCAL_AGENT_TH
 
 **Local AI Agent ที่ออกแบบให้รองรับภาษาไทยโดยเฉพาะ ที่รันบนเครื่องของคุณเอง 100%**
-ไม่มี API key, ไม่มีค่า token รายเดือน, ไม่มีข้อมูลหลุดออกไปนอกเครื่อง — ค่าเริ่มต้นคือ **Qwen3.5-9B Uncensored (mxfp4)** ที่ใช้ได้บน Mac RAM 16GB มี **Qwen3.8-27B (VLM)** สำหรับเครื่อง RAM สูง (แนะนำ 32GB+), **Qwen3.6-35B-A3B Uncensored Heretic (MoE)** และ **Qwen4-35B-A3B (MoE, VLM)** สำหรับคุณภาพสูง โดยโมเดล MoE ทั้งสองมีโหมด **SSD Stream** สำหรับเครื่อง RAM น้อย ผ่าน **MLX** (`mlx-vlm` 0.7.10+) บน Apple Silicon และ orchestrate ด้วย **LangGraph ReAct Agent**
+ไม่มี API key, ไม่มีค่า token รายเดือน, ไม่มีข้อมูลหลุดออกไปนอกเครื่อง — ค่าเริ่มต้นคือ **Qwen3.5-9B Uncensored (mxfp4)** ที่ใช้ได้บน Mac RAM 16GB มี **Qwen3.6-35B-A3B Uncensored Heretic (MoE)** และ **Qwen4-35B-A3B (MoE, VLM)** สำหรับคุณภาพสูง โดยโมเดล MoE ทั้งสองมีโหมด **SSD Stream** สำหรับเครื่อง RAM น้อย ผ่าน **MLX** (`mlx-vlm` 0.7.10+) บน Apple Silicon และ orchestrate ด้วย **LangGraph ReAct Agent**
 
-เป้าหมายของโปรเจกต์คือทำให้ Local AI Agent ที่ใช้งานได้จริงเข้าถึงคนทั่วไปได้มากขึ้น: fresh install เริ่มด้วย Qwen3.5 9B ซึ่งใช้ได้บนเครื่อง 16GB, เครื่องที่มี headroom มากกว่าเลือก Qwen3.8 27B VLM ได้ และเครื่องแรงสามารถเลือก 35B MoE (Qwen3.6 Heretic หรือ Qwen4) เพื่อคุณภาพ reasoning/tool calling สูงสุด ส่วนเครื่องที่ RAM ไม่พอสำหรับ 35B เต็มตัวเลือกโหมด SSD Stream ที่อ่าน expert จาก SSD ทีละส่วนแทนได้
+เป้าหมายของโปรเจกต์คือทำให้ Local AI Agent ที่ใช้งานได้จริงเข้าถึงคนทั่วไปได้มากขึ้น: fresh install เริ่มด้วย Qwen3.5 9B ซึ่งใช้ได้บนเครื่อง 16GB และเครื่องแรงสามารถเลือก 35B MoE (Qwen3.6 Heretic หรือ Qwen4) เพื่อคุณภาพ reasoning/tool calling สูงสุด ส่วนเครื่องที่ RAM ไม่พอสำหรับ 35B เต็มตัวเลือกโหมด SSD Stream ที่อ่าน expert จาก SSD ทีละส่วนแทนได้
 
 ---
 
@@ -78,7 +78,7 @@ open "src-tauri/target/release/bundle/macos/Agent TH.app"   # หรือใช
 
 ค่าเริ่มต้นคือ **Standalone** ที่ port `8085`. ถ้า `:8085` ถูก Agent MAX VLM ครอบครองด้วย patched launcher ที่ตรวจยืนยันได้ Agent TH จะเข้า **Shared MAX test server** แบบ read-only อัตโนมัติ: ใช้ model ที่ MAX โหลดอยู่ได้ แต่ไม่ Start/Stop/Reset/Watchdog หรือเปลี่ยน model ของ MAX. Listener อื่นที่ไม่ใช่ MAX จะไม่ถูก adopt หรือ kill
 
-> การติดตั้ง **ไม่บังคับดาวน์โหลดทุกโมเดล**: fresh install ใช้ `Qwen3.5-9B-Uncensored` (mxfp4) เป็น default และดาวน์โหลดเฉพาะโมเดลที่ถูกเปิดใช้งานจริง. ผู้ใช้สามารถเลือก `Qwen3.8-27B`, `Qwen3.6-35B Heretic` หรือ `Qwen4-35B` สำหรับคุณภาพสูงได้ภายหลัง; 27B บน RAM <20GB และ 35B แบบโหลดเต็ม (AR) บน RAM <24GB จะมีคำเตือนก่อน แต่ผู้ใช้ยังยืนยันทำต่อได้ ส่วนโหมด SSD Stream ไม่เตือนเพราะไม่ได้โหลด expert ทั้งหมดเข้า RAM
+> การติดตั้ง **ไม่บังคับดาวน์โหลดทุกโมเดล**: fresh install ใช้ `Qwen3.5-9B-Uncensored` (mxfp4) เป็น default และดาวน์โหลดเฉพาะโมเดลที่ถูกเปิดใช้งานจริง. ผู้ใช้สามารถเลือก `Qwen3.6-35B Heretic` หรือ `Qwen4-35B` สำหรับคุณภาพสูงได้ภายหลัง; 35B แบบโหลดเต็ม (AR) บน RAM <24GB จะมีคำเตือนก่อน แต่ผู้ใช้ยังยืนยันทำต่อได้ ส่วนโหมด SSD Stream ไม่เตือนเพราะไม่ได้โหลด expert ทั้งหมดเข้า RAM
 
 > เพิ่งเคย clone ครั้งแรก หรืออยากดูทุกขั้นตอนแบบละเอียด (รวม `git clone`, config, ติดตั้งแบบไม่ใช้สคริปต์) → ดู [Setup](#setup)
 
@@ -124,7 +124,7 @@ agent: [วางแผน → ค้นหาหลายมุม → อ่�
 - ระหว่าง agent ทำงาน จะเห็น **spinner 2 บรรทัด** ตลอดเวลา พร้อม context status bar แบบ real-time
 - แถบ context นับ token จริงและขยับระหว่างเทิร์น: สีแดง = system prompt, สีส้ม = tools, สีเหลือง = บทสนทนา พร้อม tok/s (มีคำว่า "(คิด)" ขณะโมเดลคิด) และจุดย่ออัตโนมัติ
 - **Ctrl+C** หยุดเทิร์นหรืองานที่กำลังทำแล้วกลับมาที่ช่องพิมพ์; **Ctrl+D** หรือ `exit` ปิดโปรแกรม
-- พิมพ์ `menu` → **Model / Think Budget / Port** เพื่อเลือก model, ระดับ Low 256 / Medium 512 / High 1024 (ค่าเริ่มต้น) / xhigh 2048 / Max 4096 และ Model Server Port จาก config กลางเดียวกับ Desktop app
+- พิมพ์ `menu` → **Model / Think Budget / Port** เพื่อเลือก model, ระดับ Low 256 / Medium 512 / High 1024 (ค่าเริ่มต้น) / xhigh 2048 / Max 4096 (Qwen4 มีระดับของตัวเอง: Low / High / xhigh) และ Model Server Port จาก config กลางเดียวกับ Desktop app
 - CLI ใช้ owner state เดียวกับ Desktop app; ใน `Standalone` Agent TH จะ start/reconcile/restart model server ของตัวเองได้โดยตรงและเคารพ intentional Stop
 - ถ้า runtime อยู่ใน `Shared MAX` Model จะถูกล็อกตาม model ที่ MAX VLM โหลดอยู่; Think Budget ของ TH ยังเปลี่ยนได้ แต่ CLI จะไม่เปลี่ยนหรือหยุด process ของ MAX
 
@@ -132,7 +132,7 @@ agent: [วางแผน → ค้นหาหลายมุม → อ่�
 
 - โฟลเดอร์ `AGENT_UI/` — desktop app แยกหน้าต่างจริง (Rust + Tauri 2, ธีมสว่าง, แถบเมนูซ้าย) พร้อม **Workspace**, **Active Workspace**, **ประวัติ**, **Activity**, streaming chat, file attachment, persistent **Pin File**, **แอป** (Text to Speech / PDF → Markdown / แปลเป็นไทย), **Model** และ **ตั้งค่า**
 - **เลย์เอาต์**: Workspace / Active / ประวัติ / Activity แบ่งจอกับแชตเพื่อให้เห็นชื่อไฟล์ระหว่างคุย ส่วน ตั้งค่า, Model และหน้าแอปเต็มจอ; ปุ่ม **แชต** ปิดหน้าเต็มจอกลับมาที่แชต, ปุ่ม **แอป** เปิดแอปที่ใช้ล่าสุด
-- หน้า **Model** แสดงโมเดลที่รองรับ 4 ตัว (ขนาดไฟล์ + RAM ที่ใช้เทียบกับ RAM เครื่องนี้ + สถานะ) และดาวน์โหลดทีละตัวได้ พร้อมความเร็วและเวลาที่เหลือโดยประมาณ (ปิดแอปแล้วโหลดต่อจากเดิม, การโหลดที่ค้างจะเริ่มต่อเอง, pin commit ของ Hugging Face); ลบโมเดลหรือไฟล์ที่โหลดไม่จบได้จากหน้านี้ โดยถามยืนยันพร้อมบอกขนาดก่อนเสมอ (ลบโมเดลที่กำลังใช้อยู่ไม่ได้); โมเดลที่ดาวน์โหลดแล้วเท่านั้นที่ขึ้นในรายการเลือกโมเดลของหน้าตั้งค่า. รายการเลือกในหน้าตั้งค่าเป็น **slot** (โมเดล + วิธีรัน) จาก `model_slots.json` เช่น AR ปกติ, SSD Stream หรือ DFlash2 สำหรับ 27B; ไม่มี MTP. ตัวเลข RAM เป็นค่าที่วัดจริงเท่านั้น (ตอนนี้วัดแล้วเฉพาะ 27B); โมเดลที่ยังไม่ได้วัดจะแสดง "ยังไม่ได้วัด RAM" แทนการเดา. หน้านี้ตรวจรายการ/ขนาดไฟล์เฉพาะตอนเปิดหน้าหรือกด "รีเฟรช" (ไม่มี timer ถามเครือข่าย)
+- หน้า **Model** แสดงโมเดลที่รองรับ 3 ตัว (ขนาดไฟล์ + RAM ที่ใช้เทียบกับ RAM เครื่องนี้ + สถานะ) และดาวน์โหลดทีละตัวได้ พร้อมความเร็วและเวลาที่เหลือโดยประมาณ (ปิดแอปแล้วโหลดต่อจากเดิม, การโหลดที่ค้างจะเริ่มต่อเอง, pin commit ของ Hugging Face); ลบโมเดลหรือไฟล์ที่โหลดไม่จบได้จากหน้านี้ โดยถามยืนยันพร้อมบอกขนาดก่อนเสมอ (ลบโมเดลที่กำลังใช้อยู่ไม่ได้); โมเดลที่ดาวน์โหลดแล้วเท่านั้นที่ขึ้นในรายการเลือกโมเดลของหน้าตั้งค่า. รายการเลือกในหน้าตั้งค่าเป็น **slot** (โมเดล + วิธีรัน) จาก `model_slots.json` คือ AR (โหลดทั้งโมเดลเข้า RAM) หรือ SSD Stream. ตัวเลข RAM เป็นค่าที่วัดจริงเท่านั้น; โมเดลที่ยังไม่ได้วัดจะแสดง "ยังไม่ได้วัด RAM" แทนการเดา. หน้านี้ตรวจรายการ/ขนาดไฟล์เฉพาะตอนเปิดหน้าหรือกด "รีเฟรช" (ไม่มี timer ถามเครือข่าย)
 - พิมพ์ `@` ในช่องข้อความเพื่อ tag ไฟล์จาก Workspace ได้โดยตรง เช่น `@world.doc สรุปไฟล์ให้หน่อย`; autocomplete รองรับไฟล์ในโฟลเดอร์ย่อยและชื่อซ้ำจะใช้ relative path เพื่อไม่เดาผิด. Backend ตรวจ canonical path ซ้ำก่อนส่ง grounding ให้ Agent จึงกัน `../`/symlink escape ได้
 - `/skill <คำสั่ง>` รันหนึ่ง turn ภายใต้ skill นั้นโดยไม่เปลี่ยนโหมดถาวร และใช้ร่วมกับ `@ไฟล์` ใน Active Workspace ได้ในข้อความเดียว เช่น `/research สรุป @report.pdf`; เมื่อมี `@` อยู่ใต้ caret ระบบเสนอไฟล์ก่อน และการเลือกคำสั่งจะแทนที่เฉพาะ token `/…` ต้นข้อความ ส่วนที่เหลือไม่หาย. `/skill` เปล่า ๆ ยังเป็นการเปิด/ปิดโหมดเหมือนเดิม และ skill ที่มีเครื่องมือเฉพาะต้องเปิดเป็นโหมด
 - แผง **Activity** แสดง log ของการทำงานเรียงจาก **ล่าสุดไปเก่าสุด** เป็นการ์ดต่อ turn: ทุก tool call แสดง arguments, สถานะ (กำลังทำงาน/เสร็จแล้ว/ไม่สำเร็จ) และตัวอย่างผลลัพธ์ ข้อความยาวย่อไว้พร้อมปุ่ม "มีต่อ"; ระหว่างเรียก tool แชตแสดงสถานะเป็นข้อความ (`กำลังใช้ bash`) ไม่ใช่แอนิเมชัน. arguments/ผลลัพธ์ผ่านการ redact ความลับ (token, password, private key, URL ที่มี credential, base64) ก่อนเสมอ
@@ -248,9 +248,11 @@ START → react (agent คุมเองทั้งหมด) → END
 | `APC_EXACT_CACHE_ENTRIES` | 2 | เก็บ exact snapshots 2 ช่อง — เหมาะกับบทสนทนาเส้นตรงแบบ guarded prefix |
 | `APC_EXACT_PREFIX_GUARD_TOKENS` | 64 | เก็บ reusable checkpoint ก่อน variable tail 64 tokens |
 
-**Thinking Budget (Native AR):** `llm.py` ส่ง `thinking_budget` เป็น top-level field ในคำขอ OpenAI-compatible ไปยัง local `mlx_vlm.server` slot ปกติใช้การสร้างข้อความแบบ native autoregressive ส่วน slot DFlash2 ของ 27B ใช้ speculative decoding และ launcher จะส่ง thinking budget ให้ drafter ด้วย; ไม่มี MTP. ค่า Think Budget ที่บันทึกไว้ก่อนปรับ preset จะรักษาระดับเดิม: legacy `1536` (xhigh) → `2048`, legacy `2048` (Max) → `4096` โดย owner file เวอร์ชันใหม่ใช้ `thinking_preset_version=2` เพื่อไม่แปลงซ้ำหลังเลือกค่าใหม่. ในโหมด Shared MAX นั้น TH ยังเป็น client read-only ไม่แก้ไขกระบวนการหรือการตั้งค่าของ MAX.
+**Thinking Budget:** `llm.py` ส่ง `thinking_budget` เป็น top-level field ในคำขอ OpenAI-compatible ไปยัง local `mlx_vlm.server` ทุก slot สร้างข้อความแบบ native autoregressive. **Qwen4 มีระดับการคิดในตัว** (`reasoning_effort`) TH จึงแสดงเฉพาะระดับที่โมเดลรู้จัก คือ Low / High / xhigh และส่งทั้งชื่อระดับกับเพดาน token; ระดับที่ไม่รองรับซึ่งบันทึกไว้จากโมเดลอื่นจะถูกปรับเป็นระดับที่ใกล้ที่สุด. ชื่อระดับเป็นข้อความต้น prompt ของ Qwen4 การเปลี่ยนระดับจึงต้องเตรียม system prompt ใหม่หนึ่งครั้ง (ครั้งต่อไปโหลดจาก SSD). ค่า Think Budget ที่บันทึกไว้ก่อนปรับ preset จะรักษาระดับเดิม: legacy `1536` (xhigh) → `2048`, legacy `2048` (Max) → `4096` โดย owner file เวอร์ชันใหม่ใช้ `thinking_preset_version=2` เพื่อไม่แปลงซ้ำหลังเลือกค่าใหม่. ในโหมด Shared MAX นั้น TH ยังเป็น client read-only ไม่แก้ไขกระบวนการหรือการตั้งค่าของ MAX.
 
-Native AR APC ของ Agent TH เป็น **registry-driven** ผ่าน `model_registry.json` ไม่ผูก logic กับชื่อ model ใน launcher: model ที่เปิด APC ต้องประกาศ `exact_cache_entries: 2` และ `template_policy` ที่รองรับ (`qwen3_tool_call`, `qwen35_tool_call`, `qwen36_heretic_tool_call`, `native_preserve`, `qwen38_dflash2_tool_choice`, `qwen4_native`). ดังนั้นการเพิ่ม model ใหม่ที่ใช้ template family เดิมทำได้โดยเพิ่ม metadata ใน registry โดยไม่ต้องเพิ่ม `if model == ...` ใน APC runtime; registry validation จะ fail closed ถ้า capacity/policy ไม่ตรง contract. ถ้า model family ใหม่มี chat-template semantics แบบใหม่จริง ๆ จึงค่อยเพิ่ม template policy ใหม่แทนการ hard-code repo ID.
+Native AR APC ของ Agent TH เป็น **registry-driven** ผ่าน `model_registry.json` ไม่ผูก logic กับชื่อ model ใน launcher: model ที่เปิด APC ต้องประกาศ `exact_cache_entries: 2` และ `template_policy` ที่รองรับ (`qwen3_tool_call`, `qwen35_tool_call`, `qwen36_heretic_tool_call`, `qwen4_native`). ดังนั้นการเพิ่ม model ใหม่ที่ใช้ template family เดิมทำได้โดยเพิ่ม metadata ใน registry โดยไม่ต้องเพิ่ม `if model == ...` ใน APC runtime; registry validation จะ fail closed ถ้า capacity/policy ไม่ตรง contract. ถ้า model family ใหม่มี chat-template semantics แบบใหม่จริง ๆ จึงค่อยเพิ่ม template policy ใหม่แทนการ hard-code repo ID.
+
+**System prompt บน SSD:** slot ที่ตั้ง `apc_base_prefix_disk` (Qwen4 และ Qwen3.6 ทั้ง AR และ SSD Stream) เก็บผลประมวลของ system prompt กับคำอธิบายเครื่องมือไว้ที่ `~/.cache/endeavor-agent-th/base-prefix/` แล้วโหลดกลับหลังเปิด server ใหม่ จึงไม่ต้องอ่านราว 20,000 token ซ้ำ (Qwen4 SSD Stream บน M5: คำตอบแรกหลัง restart ลดจากราว 25 เหลือราว 1 วินาที). ไฟล์ละราว 0.5GB สำหรับ Qwen4 เก็บล่าสุด 3 ไฟล์ต่อโมเดล ไฟล์ที่ไม่ได้ใช้ 14 วันถูกลบเอง และลบโฟลเดอร์นี้ทิ้งเองได้ทุกเมื่อ. เปลี่ยนที่เก็บด้วย `ENDEAVOR_TH_BASE_PREFIX_DIR`. ไม่มีบทสนทนาอยู่ในไฟล์นี้ (ดู [หลักการ](#หลักการ))
 
 ---
 
@@ -259,7 +261,7 @@ Native AR APC ของ Agent TH เป็น **registry-driven** ผ่าน `
 | Layer | เทคโนโลยี | หน้าที่ |
 |---|---|---|
 | **LLM Runtime** | [MLX](https://github.com/ml-explore/mlx) | รัน Qwen แบบ quantized (4-bit) บน Apple Silicon GPU ผ่าน Metal |
-| **Model** | `TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4` (default), `mlx-community/Qwen3.8-27B-4bit` (VLM), `froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit` (MoE) หรือ `mlx-community/Qwen4-35B-A3B-4bit` (MoE, VLM) | 9B เป็นค่าเริ่มต้นและใช้ได้บนเครื่อง 16GB, 27B/35B เป็นตัวเลือกคุณภาพสูง; 35B ทั้งสองตัวมีโหมด SSD Stream |
+| **Model** | `TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4` (default), `froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit` (MoE) หรือ `mlx-community/Qwen4-35B-A3B-4bit` (MoE, VLM) | 9B เป็นค่าเริ่มต้นและใช้ได้บนเครื่อง 16GB, 35B เป็นตัวเลือกคุณภาพสูง; 35B ทั้งสองตัวมีโหมด SSD Stream |
 | **Agent Framework** | [LangGraph](https://github.com/langchain-ai/langgraph) `create_react_agent` | ReAct loop, state graph, checkpointing |
 | **LLM Client** | LangChain Core + `langchain-openai` | คุยกับ `mlx_vlm.server` ผ่าน OpenAI-compatible API |
 | **Backend Server** | [FastAPI](https://fastapi.tiangolo.com/) + `uvicorn` | authenticated WebSocket/REST backend สำหรับ desktop app และ custom clients |
@@ -290,7 +292,7 @@ Agent ตัวนี้ออกแบบมาให้ "เขียนได
 
 ### หลักการ
 
-- **APC cache อยู่ใน memory เท่านั้น** — mlx-vlm 0.7 เปิด disk tier ของ APC เอง (snapshot ~1GB ต่อ turn ยาว สูงสุด 20GB ต่อโมเดล) ซึ่งเก็บ cache ที่มาจากบทสนทนาจริงลงดิสก์ถาวร; Agent TH ปิดและลบ snapshot ที่ค้างอยู่ทุกครั้งที่เปิด server เพื่อให้ข้อมูลบทสนทนาไม่ค้างบนดิสก์โดยผู้ใช้ไม่ได้เลือก
+- **Cache ของบทสนทนาอยู่ใน memory เท่านั้น** — mlx-vlm 0.7 เปิด disk tier ของ APC เอง (snapshot ~1GB ต่อ turn ยาว สูงสุด 20GB ต่อโมเดล) ซึ่งเก็บ cache ที่มาจากบทสนทนาจริงลงดิสก์ถาวร; Agent TH ปิดและลบ snapshot ที่ค้างอยู่ทุกครั้งที่เปิด server เพื่อให้ข้อมูลบทสนทนาไม่ค้างบนดิสก์โดยผู้ใช้ไม่ได้เลือก. สิ่งเดียวที่เขียนลง SSD คือผลประมวลของ system prompt กับคำอธิบายเครื่องมือ (ส่วนก่อนข้อความแรกของผู้ใช้) ซึ่งรวม `memory.md` ของผู้ใช้เพราะเป็นส่วนหนึ่งของ system prompt; โฟลเดอร์นี้เปิดอ่านได้เฉพาะเจ้าของเครื่อง
 - **สิทธิ์เขียนใช้ร่วมกัน** — `edit` และ guarded `bash` เขียนได้ใน internal `workspace/`, Active Workspace ชั่วคราว หรือ Approved Edit Folders ที่ผู้ใช้อนุมัติไว้เท่านั้น. Bash จำกัดสิทธิ์ของแต่ละ call ให้แคบลงตามไฟล์หรือ tree ที่ร้องขอ. `bash_bg` และ `python_exec` คง sandbox ปกติและไม่ได้รับสิทธิ์แก้ artifact ที่ผู้ใช้ร้องขอ
 - **อ่านก่อนแก้ไฟล์เดิม** — การแก้ไฟล์เดิมผ่านเครื่องมือ agent ต้องมี `read_file` ที่สำเร็จใน turn ปัจจุบันก่อน. `edit` รองรับ atomic `create`, `replace`, `line`, `batch`; create จะไม่เขียนทับไฟล์เดิม
 - **Bash mutation ต้องมีหลักฐานจาก disk** — exit code หรือ stdout ไม่ถือว่าเขียนไฟล์สำเร็จ. Host ตรวจ delta แบบจำกัดขนาดและแนบ path/type/SHA-256 เฉพาะเมื่อพบการเปลี่ยนแปลงจริง
@@ -395,10 +397,9 @@ Skill mode คือ system prompt + tool set เฉพาะทาง เปิ
 
 - macOS Apple Silicon (M1/M2/M3/M4/M5)
 - **Qwen3.5-9B Uncensored mxfp4 (default):** ใช้งาน Agent TH ได้บน unified memory **16GB**
-- **Qwen3.8-27B 4-bit (VLM):** โมเดลใหญ่ (น้ำหนักราว 15GB) — ระบบเตือนเมื่อ unified memory ต่ำกว่า **20GB** (เตือนเท่านั้น ไม่บล็อก; แนะนำ 32GB+ เพื่อ headroom ของ KV/APC); native APC ถูกจำกัดที่ 6GB ผ่าน `memory_max_gb` ใน `model_registry.json`. มี slot **DFlash2** (speculative decoding ด้วย drafter) ให้เลือกเพิ่ม
 - **Qwen3.6-35B-A3B Uncensored Heretic 4-bit (MoE):** slot AR โหลดเต็มและเตือนบนเครื่อง RAM <24GB; slot **SSD Stream** ไม่เตือน
 - **Qwen4-35B-A3B 4-bit (MoE, VLM):** ต้องใช้ `mlx-vlm` **0.8.4** ใน env แยก (ดูด้านล่าง); slot AR เตือนบนเครื่อง RAM <24GB, slot **SSD Stream** ไม่เตือน
-- **SSD Stream:** เก็บ expert ของ MoE ไว้บน SSD แล้วอ่านเฉพาะ expert ที่ถูกเลือกเข้ามาทีละ layer ผ่าน CPU (ใน TH ไม่มีทาง GPU resolve และไม่มีการอ่านล่วงหน้าแบบ GPU); ช้ากว่าโหลดเต็มแต่ใช้ RAM น้อยกว่ามาก. ตัวอ่านไฟล์ native (`scripts/qwen4_qio.c`) ถูก compile ด้วย `clang` ตอนใช้ครั้งแรก ถ้าไม่มี clang จะใช้ Python `os.preadv` แทน (ติดตั้ง clang ด้วย `xcode-select --install`). ดัดแปลงจาก AiiStream Q4 (Apache-2.0). เมื่อไม่ได้ใช้ 30 นาทีจะลดช่อง expert ใน RAM เหลือ 8 ต่อ layer แล้วขยายกลับเองเมื่อมีคำถามใหม่
+- **SSD Stream:** เก็บ expert ของ MoE ไว้บน SSD แล้วอ่านเฉพาะ expert ที่ถูกเลือกเข้ามาทีละ layer; ช้ากว่าโหลดเต็มแต่ใช้ RAM น้อยกว่ามาก. GPU เลือก expert ที่อยู่ใน RAM แล้วเอง (`expert_gpu_resolve`) และตอนอ่าน prompt ใช้ expert ที่อยู่ใน RAM ซ้ำแทนการอ่านจาก SSD ใหม่ (`expert_prefill_reuse`); คำตอบเหมือนเดิมทุกตัวอักษร วัดบน M5: Qwen4 25 → 36 token/วินาที, Qwen3.6 34 → 63 token/วินาที. ตัวอ่านไฟล์ native (`scripts/qwen4_qio.c`) ถูก compile ด้วย `clang` ตอนใช้ครั้งแรก ถ้าไม่มี clang จะใช้ Python `os.preadv` แทน (ติดตั้ง clang ด้วย `xcode-select --install`). ดัดแปลงจาก AiiStream Q4 (Apache-2.0). เมื่อไม่ได้ใช้ 30 นาทีจะลดช่อง expert ใน RAM เหลือ 8 ต่อ layer แล้วขยายกลับเองเมื่อมีคำถามใหม่
 - ปริมาณ RAM ที่ใช้จริงขึ้นกับ context length, KV cache, tools และโปรแกรมอื่นที่เปิดพร้อมกัน ตัวเลขข้างต้นจึงเป็นแนวทางสำหรับการใช้งาน Agent ไม่ใช่เพียงการโหลด weights ให้สำเร็จ
 - Python 3.11 via conda (`mlx` env)
 - `mlx-vlm` **0.7.10 ขึ้นไป** (ปักไว้ใน `install_library/requirements.txt`) — launcher ของ Agent TH ปฏิเสธการเปิด server ถ้าเวอร์ชันเก่ากว่านี้ หาก env ของ agent มี mlx-vlm เก่ากว่า ให้ตั้ง `V2_MODEL_SERVER_PYTHON` ชี้ไปยัง Python ของ env ที่มี 0.7.10+ (agent ยังรันใน env เดิมได้)
@@ -597,7 +598,7 @@ def my_tool(query: str) -> str:
 
 ### ใช้โมเดลอื่น
 
-default runtime model คือ **Qwen3.5-9B Uncensored**. สามารถเลือก **Qwen3.8-27B (VLM)** (AR หรือ DFlash2) และถ้าต้องการคุณภาพ reasoning สูงขึ้นสามารถเลือก **Qwen3.6-35B-A3B Heretic** หรือ **Qwen4-35B-A3B** (AR หรือ SSD Stream); เครื่องที่มี RAM ต่ำกว่า 20GB จะได้รับคำเตือนก่อน download/load เฉพาะ 27B (และต่ำกว่า 24GB เฉพาะ 35B แบบ AR) แต่ยังยืนยันใช้ได้
+default runtime model คือ **Qwen3.5-9B Uncensored**. ถ้าต้องการคุณภาพ reasoning สูงขึ้นสามารถเลือก **Qwen3.6-35B-A3B Heretic** หรือ **Qwen4-35B-A3B** (AR หรือ SSD Stream); เครื่องที่มี RAM ต่ำกว่า 24GB จะได้รับคำเตือนก่อน download/load เฉพาะ 35B แบบ AR แต่ยังยืนยันใช้ได้
 
 วิธีปกติคือเลือกจาก **Settings ของ Desktop app** หรือ CLI `menu` โดยใช้ `workspace/runtime_settings.json` ร่วมกัน. ใน `Standalone` Agent TH เป็น owner ของ model server และสามารถ restart model/ย้าย port ของตัวเองได้; Settings มี Watchdog + Start/Stop/Reset. ใน `Shared MAX` TH เป็น client read-only: Model ล็อกตาม MAX VLM, Think Budget ยังเป็นของ TH และ lifecycle controls ถูกปิด. เมื่อกลับจาก Shared MAX ระบบคืน **standalone model เดิมของ TH** ไม่เอา model ของ MAX มาทับค่าที่เคยเลือกไว้
 

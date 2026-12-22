@@ -18,7 +18,7 @@ from langchain_openai import ChatOpenAI as _ChatOpenAI
 from config import (
     API_KEY, TEMPERATURE, MAX_TOKENS, REPETITION_PENALTY,
     APC_TENANT, APC_BACKGROUND_TENANT,
-    get_model, get_thinking_budget, get_mlx_base_url,
+    get_model, get_reasoning_effort, get_thinking_budget, get_mlx_base_url,
 )
 
 
@@ -294,6 +294,11 @@ def build_llm(
             if thinking_budget_override is not None
             else get_thinking_budget()
         )
+        # A model with named levels reads the level at the start of its prompt. Helpers with a smaller budget still send the
+        # agent's own level: another one would change those bytes and lose the cached conversation.
+        effort = get_reasoning_effort()
+        if effort is not None:
+            extra_body.setdefault("reasoning_effort", effort)
     params["extra_body"] = extra_body
     caller_headers["X-APC-Tenant"] = APC_TENANT if apc_cache else APC_BACKGROUND_TENANT
     params["default_headers"] = caller_headers

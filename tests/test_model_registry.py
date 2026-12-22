@@ -53,14 +53,14 @@ class ModelRegistryTests(unittest.TestCase):
                     "native_apc": {
                         "enabled": True,
                         "exact_cache_entries": 2,
-                        "template_policy": "native_preserve",
+                        "template_policy": "qwen4_native",
                     },
                 }
             ],
         }
         registry = self._load_payload(payload)
         spec = registry.get("future/model")
-        self.assertEqual(spec.native_apc.template_policy, "native_preserve")
+        self.assertEqual(spec.native_apc.template_policy, "qwen4_native")
         self.assertEqual(spec.native_apc.exact_cache_entries, 2)
         self.assertTrue(spec.native_apc.enabled)
 
@@ -88,7 +88,7 @@ class ModelRegistryTests(unittest.TestCase):
                     "native_apc": {
                         "enabled": True,
                         "exact_cache_entries": 8,
-                        "template_policy": "native_preserve",
+                        "template_policy": "qwen4_native",
                     },
                 }
             ],
@@ -123,21 +123,10 @@ class ModelRegistryTests(unittest.TestCase):
         self.assertEqual(REGISTRY.default_model, default)
         self.assertEqual(config.DEFAULT_MODEL, default)
         self.assertEqual(REGISTRY.role("default").repo_id, REGISTRY.default_model)
-        self.assertEqual(len(REGISTRY.selectable_models), 4)
+        self.assertEqual(len(REGISTRY.selectable_models), 3)
         for spec in REGISTRY.selectable_models:
             self.assertNotIn("flash", spec.repo_id.lower())
         self.assertEqual(REGISTRY.role("next_generation").repo_id, "mlx-community/Qwen4-35B-A3B-4bit")
-
-    def test_qwen38_27b_declares_native_preserve_and_a_memory_cap(self):
-        spec = REGISTRY.get("mlx-community/Qwen3.8-27B-4bit")
-        self.assertTrue(spec.selectable)
-        self.assertEqual(spec.native_apc.template_policy, "native_preserve")
-        self.assertEqual(spec.native_apc.exact_cache_entries, 2)
-        self.assertEqual(spec.native_apc.memory_max_gb, 6.0)
-        self.assertIn(spec.repo_id, config.MODEL_CHOICES)
-        for other in REGISTRY.models:
-            if other.repo_id != spec.repo_id:
-                self.assertIsNone(other.native_apc.memory_max_gb, other.repo_id)
 
     def _payload_with_cap(self, cap):
         return {
@@ -154,7 +143,7 @@ class ModelRegistryTests(unittest.TestCase):
                         "enabled": True,
                         "exact_cache_entries": 2,
                         "memory_max_gb": cap,
-                        "template_policy": "native_preserve",
+                        "template_policy": "qwen4_native",
                     },
                 }
             ],

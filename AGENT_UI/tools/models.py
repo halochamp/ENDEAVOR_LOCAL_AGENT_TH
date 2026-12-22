@@ -3,7 +3,7 @@
 
     python tools/models.py list [--check]       one JSON line: models (grouped by target repo) with their slots;
                                                 --check also asks Hugging Face for unknown sizes (page open / Refresh)
-    python tools/models.py download <repo_id>   starts a background download (target + every draft its slots use)
+    python tools/models.py download <repo_id>   starts a background download
     python tools/models.py cancel <repo_id>
     python tools/models.py delete_info <repo_id>   what a delete would remove and free, or why it is refused (changes nothing)
     python tools/models.py delete <repo_id>        deletes the model, or what an unfinished download left; the page asks first
@@ -40,11 +40,9 @@ MAX_IDLE_TRIES = 5
 SPEED_WINDOW_S = 60    # files grow in bursts (the downloader buffers in RAM), so speed is averaged over this long
 ETA_AFTER_S = 40       # and no remaining time is shown before this much was measured
 # Peak phys_footprint (GiB) of the model server for a native-AR slot, measured on an M5 48 GB: each slot loaded fresh, one
-# 4.6k-token prompt + 300 tokens out. Long chats need more. A model not measured yet shows "not measured", never a guess
-# (a figure measured with a speed-up (DFlash) would not apply to Agent TH's native AR).
+# 4.6k-token prompt + 300 tokens out. Long chats need more. A model not measured yet shows "not measured", never a guess.
 RAM_GB = {
     # Only models measured on this project's own launcher are listed; the others show no RAM figure.
-    "mlx-community/Qwen3.8-27B-4bit": 31.8,               # dense 27B: prefill peaks above a 35B MoE
 }
 RAM_NOTE = "วัดที่ prompt 4.6k token · บทสนทนายาวใช้มากกว่านี้"
 RAM_NOTES: dict[str, str] = {}
@@ -202,10 +200,9 @@ def check(slot) -> tuple[bool, str]:
         reason = str(e)[:200]
     moved = []
     try:
-        for a in filter(None, (slot.target, slot.draft)):
-            old = set_main_ref(a.repo_id, a.revision)
-            if old:
-                moved.append((a.repo_id, old))
+        old = set_main_ref(slot.target.repo_id, slot.target.revision)
+        if old:
+            moved.append((slot.target.repo_id, old))
         if moved:
             model_slots.preflight_slot(slot)
             return True, ""
@@ -225,10 +222,8 @@ def models() -> list[dict]:
             "ram_note": RAM_NOTES.get(slot.target.repo_id, RAM_NOTE) if slot.target.repo_id in RAM_GB else "",
             "repos": {slot.target.repo_id: slot.target.revision}, "variants": [],
         })
-        if slot.draft and slot.selectable:  # a switched-off speed-up is not worth its download
-            g["repos"][slot.draft.repo_id] = slot.draft.revision
         ready, reason = check(slot)
-        g["variants"].append({"slot_id": slot.slot_id, "label": slot.label, "acceleration": slot.acceleration_mode,
+        g["variants"].append({"slot_id": slot.slot_id, "label": slot.label,
                               "selectable": slot.selectable, "ready": ready, "reason": reason})
     out = []
     for g in groups.values():
@@ -292,13 +287,9 @@ def cancel(repo: str) -> dict:
 
 
 def owned_repos(repo: str) -> list[Path]:
-    """Cache folders that belong to this model alone: its target and every draft no other model uses."""
-    mine, others = set(), set()
-    for slot in model_slots.current_registry().slots:
-        ids = {slot.target.repo_id} | ({slot.draft.repo_id} if slot.draft else set())
-        (mine if slot.target.repo_id == repo else others).update(ids)
+    """The cache folder of this model; none for a repo that is not one of ours."""
     root = cache_root()
-    dirs = [model_slots._repo_cache_dir(root, r) for r in sorted(mine - others)]
+    dirs = [model_slots._repo_cache_dir(root, r) for r in {s.target.repo_id for s in model_slots.current_registry().slots} if r == repo]
     return [d for d in dirs if d.is_dir() and not d.is_symlink() and d.parent == root and d.name.startswith("models--")]
 
 

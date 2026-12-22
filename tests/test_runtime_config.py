@@ -59,7 +59,6 @@ class SharedRuntimeConfigTests(unittest.TestCase):
     def test_labels_options_and_default_server_contract(self) -> None:
         settings = config.get_runtime_settings()
         self.assertEqual(config.get_model_label(), "Qwen3.5 9B Uncensored · AR")
-        self.assertEqual(config.MODEL_LABELS[config.BALANCED_VLM_MODEL], "Qwen3.8 27B · VLM")
         self.assertEqual(config.MODEL_LABELS[config.HIGH_QUALITY_MODEL], "Qwen3.6 35B Uncensored · VLM")
         self.assertEqual(config.MODEL_LABELS[config.NEXT_GENERATION_MODEL], "Qwen4 35B · VLM")
         self.assertEqual(settings["selected"], config.DEFAULT_SLOT_ID)
@@ -137,13 +136,11 @@ class SharedRuntimeConfigTests(unittest.TestCase):
 
     def test_default_model_is_the_uncensored_9b_and_the_max_models_are_selectable(self) -> None:
         self.assertEqual(config.DEFAULT_MODEL, "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4")
-        self.assertEqual(config.BALANCED_VLM_MODEL, "mlx-community/Qwen3.8-27B-4bit")
         self.assertEqual(config.HIGH_QUALITY_MODEL, "froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit")
         self.assertEqual(config.NEXT_GENERATION_MODEL, "mlx-community/Qwen4-35B-A3B-4bit")
         self.assertEqual(
             list(config.MODEL_CHOICES),
-            [config.DEFAULT_MODEL, config.BALANCED_VLM_MODEL, config.HIGH_QUALITY_MODEL,
-             config.NEXT_GENERATION_MODEL],
+            [config.DEFAULT_MODEL, config.HIGH_QUALITY_MODEL, config.NEXT_GENERATION_MODEL],
         )
         self.assertEqual(config.DEFAULT_SLOT_ID, "qwen35-9b-uncensored-ar")
 
@@ -220,19 +217,15 @@ class SharedRuntimeConfigTests(unittest.TestCase):
             config.DEFAULT_MODEL, ram_bytes=16 * gb,
         ))
 
-    def test_27b_warning_floor_is_below_35b_and_matches_weight_size(self) -> None:
-        gb = 1024 ** 3
-        floor_27b = config.get_model_spec(config.BALANCED_VLM_MODEL).ram_warning_below_gib
-        floor_35b = config.get_model_spec(config.HIGH_QUALITY_MODEL).ram_warning_below_gib
-        # 27B (15 GB weights) needs less than 35B (20 GB weights), so its floor must be lower
-        self.assertEqual(floor_27b, 20)
-        self.assertLess(floor_27b, floor_35b)
-        for ram, warn_27b, warn_35b in ((16, True, True), (18, True, True), (20, False, True), (24, False, False)):
-            with self.subTest(ram_gb=ram):
-                self.assertEqual(
-                    config.high_quality_model_warning_required(config.BALANCED_VLM_MODEL, ram_bytes=ram * gb), warn_27b)
-                self.assertEqual(
-                    config.high_quality_model_warning_required(config.HIGH_QUALITY_MODEL, ram_bytes=ram * gb), warn_35b)
+    def test_settings_of_a_removed_model_fall_back_to_the_default(self) -> None:
+        gone = "mlx-community/Qwen3.8-27B-4bit"
+        Path(config._RUNTIME_SETTINGS_PATH).write_text(json.dumps({
+            "owner": "agent_th", "model": gone, "standalone_model": gone, "slot_id": "qwen38-27b-ar",
+            "standalone_slot_id": "qwen38-27b-ar", "server_mode": "standalone", "server_port": 8085,
+            "thinking_budget": 512, "thinking_preset_version": 2,
+        }), encoding="utf-8")
+        config.refresh_runtime_settings_from_file()
+        self.assertEqual(config.get_slot_id(), config.DEFAULT_SLOT_ID)
 
     def test_cli_warning_names_the_selected_model_not_a_hardcoded_one(self) -> None:
         gb = 1024 ** 3
@@ -240,10 +233,10 @@ class SharedRuntimeConfigTests(unittest.TestCase):
         with patch.object(config, "physical_memory_bytes", return_value=16 * gb), \
              patch.object(endeavor_agent, "prompt_user", return_value="n"), \
              patch("builtins.print", side_effect=lambda *a, **k: shown.append(" ".join(map(str, a)))):
-            endeavor_agent._confirm_high_quality_model_on_low_ram(config.BALANCED_VLM_MODEL)
+            endeavor_agent._confirm_high_quality_model_on_low_ram(config.NEXT_GENERATION_MODEL)
         text = "\n".join(shown)
-        self.assertIn("Qwen3.8 27B", text)
-        self.assertNotIn("35B", text)
+        self.assertIn("Qwen4 35B", text)
+        self.assertNotIn("Qwen3.6", text)
 
     def test_cli_35b_low_ram_warning_is_confirmable_not_blocked(self) -> None:
         gb = 1024 ** 3

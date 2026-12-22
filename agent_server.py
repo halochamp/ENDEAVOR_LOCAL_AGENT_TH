@@ -808,7 +808,10 @@ async def _apply_runtime_settings(
                 "runtime settings applied model=%s budget=%s mode=%s port=%s",
                 get_model(), get_thinking_budget(), get_server_mode(), get_server_port(),
             )
-            if changed.get("model_changed"):
+            # A reasoning level by name is the first text of the prompt: another level is another base prompt.
+            if changed.get("model_changed") or (
+                changed.get("thinking_budget_changed") and _config.get_reasoning_effort()
+            ):
                 warm = await _prepare_base_prompt_after_switch()
                 log.info("base system prompt after switch: %s", warm)
 

@@ -23,7 +23,7 @@ if str(_PROJECT_DIR) not in sys.path:
 
 from model_registry import ModelRegistryError, get_native_apc_contract
 
-# Native APC memory ceiling, sorted tool-schema keys and the speculative/APC fixes
+# Native APC memory ceiling, sorted tool-schema keys and the APC fixes
 # this project depends on first shipped in mlx-vlm 0.7.10; older servers are refused.
 MIN_MLX_VLM = "0.7.10"
 
@@ -147,8 +147,8 @@ def main() -> None:
             apply_apc_patches=_apply_apc_patches,
             install_owner_model_gate=_install_owner_model_gate,
         )
-    except vlm_slot_launch.SpeculativeConfigError as exc:
-        print(f"endeavor_speculative: STARTUP ERROR: {exc}", file=sys.stderr, flush=True)
+    except vlm_slot_launch.SlotLaunchError as exc:
+        print(f"endeavor_slot: STARTUP ERROR: {exc}", file=sys.stderr, flush=True)
         raise SystemExit(2) from None
 
 

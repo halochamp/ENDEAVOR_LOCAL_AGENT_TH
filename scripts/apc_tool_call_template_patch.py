@@ -41,28 +41,7 @@ _QWEN36_REQUIRED_TOOL_CHOICE_PATCH = (
     "~ '. Emit that tool call only; do not answer in prose/code.\\n' }}\n"
     "{%- endif %}\n"
 )
-_NATIVE_STABLE_CONDITION = (
-    "preserve_thinking is undefined or preserve_thinking is true "
-    "or loop.index0 > ns.last_query_index"
-)
 _NATIVE_PATCH_MARKER = "_endeavor_native_preserve_thinking_apc_patch"
-_QWEN38_DFLASH2_PATCH_MARKER = "_endeavor_qwen38_dflash2_tool_choice_apc_patch"
-_QWEN38_GENERATION_PROMPT_ANCHOR = _QWEN36_GENERATION_PROMPT_ANCHOR
-_QWEN38_REQUIRED_TOOL_CHOICE_MARKER = (
-    "{# _endeavor_qwen38_dflash2_required_tool_choice_patch #}"
-)
-_QWEN38_REQUIRED_TOOL_CHOICE_PATCH = (
-    _QWEN38_REQUIRED_TOOL_CHOICE_MARKER
-    + "\n{%- if add_generation_prompt and tool_choice is defined "
-    "and tool_choice is mapping and tool_choice.get('type') == 'function' "
-    "and tool_choice.get('function') is mapping "
-    "and tool_choice['function'].get('name') is string "
-    "and tool_choice['function']['name']|length > 0 %}\n"
-    "    {{- '[REQUIRED TOOL] Your next action MUST be a call to ' "
-    "~ (tool_choice['function']['name'] | tojson) "
-    "~ '. Emit that tool call only; do not answer in prose/code.\\n' }}\n"
-    "{%- endif %}\n"
-)
 _POSITION_UPSTREAM_TAG = "{%- if loop.index0 > ns.last_query_index %}"
 _POSITION_PATCHED_TAG = (
     "{%- if loop.index0 > ns.last_query_index "
@@ -96,8 +75,6 @@ SUPPORTED_TEMPLATE_POLICIES = frozenset({
     "qwen36_heretic_tool_call",
     "qwen35_tool_call",
     "qwen3_tool_call",
-    "native_preserve",
-    "qwen38_dflash2_tool_choice",
     "qwen4_native",
 })
 
@@ -206,58 +183,6 @@ def patch_qwen3_template_text(template: str) -> str:
     )
 
 
-def validate_native_template_text(template: str) -> bool:
-    """Validate Qwen3.8's native cross-turn thinking-preservation contract."""
-    if not isinstance(template, str) or not template:
-        raise TemplatePatchError("chat template is missing or not a string")
-    if template.count(_NATIVE_STABLE_CONDITION) != 1:
-        raise TemplatePatchError(
-            "expected exactly one native preserve-thinking condition for Qwen3.8"
-        )
-    tool_predicate = (
-        "message.tool_calls and message.tool_calls is iterable "
-        "and message.tool_calls is not mapping"
-    )
-    if tool_predicate not in template:
-        raise TemplatePatchError("Qwen3.8 tool-call rendering predicate is missing")
-    return True
-
-
-def patch_qwen38_dflash2_template_text(template: str) -> str:
-    """Add a late, request-local named-tool hint for Qwen3.8 DFlash2 only.
-
-    DFlash2's paired exact-prefix cache can reuse history only when the named
-    tool does not rewrite the beginning of the request. The caller-side
-    DFlash2 request patch keeps tool schemas and messages stable; this suffix
-    communicates the specific choice immediately before generation. With no
-    specific choice, the rendered native template remains byte-identical.
-    """
-    if not isinstance(template, str) or not template:
-        raise TemplatePatchError("chat template is missing or not a string")
-    validate_native_template_text(template)
-
-    marker_count = template.count(_QWEN38_REQUIRED_TOOL_CHOICE_MARKER)
-    patch_count = template.count(_QWEN38_REQUIRED_TOOL_CHOICE_PATCH)
-    anchor_count = template.count(_QWEN38_GENERATION_PROMPT_ANCHOR)
-    if marker_count == patch_count == 1 and anchor_count == 1:
-        return template
-    if marker_count or patch_count:
-        raise TemplatePatchError(
-            "Qwen3.8 DFlash2 template contains an incomplete or duplicated "
-            "named-tool patch"
-        )
-    if anchor_count != 1:
-        raise TemplatePatchError(
-            "expected exactly one Qwen3.8 final generation assistant anchor; "
-            f"found {anchor_count}"
-        )
-    return template.replace(
-        _QWEN38_GENERATION_PROMPT_ANCHOR,
-        _QWEN38_REQUIRED_TOOL_CHOICE_PATCH + _QWEN38_GENERATION_PROMPT_ANCHOR,
-        1,
-    )
-
-
 def _processor_template(processor: Any) -> str | None:
     direct = getattr(processor, "chat_template", None)
     if isinstance(direct, str) and direct:
@@ -288,28 +213,6 @@ def _read_snapshot_template(target_snapshot: str | Path | None) -> str:
     if not isinstance(template, str) or not template:
         raise TemplatePatchError("pinned tokenizer_config.json has no string chat_template")
     return template
-
-
-def apply_native_preserve(target_snapshot: str | Path | None) -> bool:
-    """Lock Qwen3.8's already-native stable thinking-history behavior.
-
-    Qwen3.8 currently preserves historical assistant thinking wrappers whenever
-    ``preserve_thinking`` is absent.  Explicitly supply ``True`` so an upstream
-    default change cannot silently break Qwen3.8 exact-prefix reuse.
-    """
-    try:
-        validate_native_template_text(_read_snapshot_template(target_snapshot))
-    except TemplatePatchError as exc:
-        print(
-            "endeavor_apc_tool_template: Qwen3.8 native template validation failed: "
-            f"{exc}",
-            flush=True,
-        )
-        return False
-
-    return _install_preserve_lock(
-        "Qwen3.8 native thinking-history preservation locked for exact APC reuse"
-    )
 
 
 def _install_preserve_lock(message: str) -> bool:
@@ -369,79 +272,14 @@ def validate_qwen4_template_text(template: str) -> None:
 
 
 def apply_qwen4_native(target_snapshot: str | Path | None) -> bool:
-    """Qwen4 on mlx-vlm: validate the pinned template, then lock ``preserve_thinking=True`` like Qwen3.8 does."""
+    """Qwen4 on mlx-vlm: validate the pinned template, then lock ``preserve_thinking=True``, so an upstream change of that default
+    cannot silently break prefix reuse."""
     try:
         validate_qwen4_template_text(_read_snapshot_template(target_snapshot))
     except TemplatePatchError as exc:
         print(f"endeavor_apc_tool_template: Qwen4 native template validation failed: {exc}", flush=True)
         return False
     return _install_preserve_lock("Qwen4 native thinking-history preservation locked for exact APC reuse")
-
-
-def apply_qwen38_dflash2_tool_choice(target_snapshot: str | Path | None) -> bool:
-    """Install Qwen3.8 thinking preservation plus DFlash2's late tool hint."""
-    try:
-        patch_qwen38_dflash2_template_text(_read_snapshot_template(target_snapshot))
-    except TemplatePatchError as exc:
-        print(
-            "endeavor_apc_tool_template: Qwen3.8 DFlash2 template validation failed: "
-            f"{exc}",
-            flush=True,
-        )
-        return False
-
-    try:
-        from mlx_vlm import prompt_utils
-    except Exception as exc:
-        print(
-            "endeavor_apc_tool_template: mlx_vlm.prompt_utils unavailable: "
-            f"{type(exc).__name__}: {exc}",
-            flush=True,
-        )
-        return False
-
-    current = getattr(prompt_utils, "get_chat_template", None)
-    if not callable(current):
-        print("endeavor_apc_tool_template: get_chat_template seam unavailable", flush=True)
-        return False
-    if getattr(current, _QWEN38_DFLASH2_PATCH_MARKER, False):
-        return True
-
-    original = current
-
-    def patched_qwen38_dflash2_get_chat_template(
-        processor,
-        messages,
-        add_generation_prompt,
-        tokenize=False,
-        **kwargs,
-    ):
-        # The OpenAI path uses the owner's native processor template. Keep an
-        # explicit caller template untouched, as upstream does.
-        if kwargs.get("chat_template") is None:
-            template = _processor_template(processor)
-            if template is None:
-                raise TemplatePatchError(
-                    "owner processor exposes no string chat template"
-                )
-            kwargs["chat_template"] = patch_qwen38_dflash2_template_text(template)
-        kwargs.setdefault("preserve_thinking", True)
-        return original(
-            processor,
-            messages,
-            add_generation_prompt,
-            tokenize=tokenize,
-            **kwargs,
-        )
-
-    setattr(patched_qwen38_dflash2_get_chat_template, _QWEN38_DFLASH2_PATCH_MARKER, True)
-    setattr(patched_qwen38_dflash2_get_chat_template, "_endeavor_original", original)
-    prompt_utils.get_chat_template = patched_qwen38_dflash2_get_chat_template
-    print(
-        "endeavor_apc_tool_template: Qwen3.8 DFlash2 keeps tool choice request-local",
-        flush=True,
-    )
-    return True
 
 
 def _apply_rewriter_policy(
@@ -540,7 +378,7 @@ def apply_qwen36_heretic_tool_call(target_snapshot: str | Path | None) -> bool:
 
 
 def apply_policy(policy: str, target_snapshot: str | Path | None) -> bool:
-    """Apply one declarative APC template policy (native AR or native DFlash)."""
+    """Apply one declarative APC template policy."""
     policy = str(policy or "").strip()
     if policy == "qwen36_heretic_tool_call":
         return apply_qwen36_heretic_tool_call(target_snapshot)
@@ -548,12 +386,8 @@ def apply_policy(policy: str, target_snapshot: str | Path | None) -> bool:
         return apply_qwen35_tool_call(target_snapshot)
     if policy == "qwen3_tool_call":
         return apply_qwen3_tool_call(target_snapshot)
-    if policy == "native_preserve":
-        return apply_native_preserve(target_snapshot)
     if policy == "qwen4_native":
         return apply_qwen4_native(target_snapshot)
-    if policy == "qwen38_dflash2_tool_choice":
-        return apply_qwen38_dflash2_tool_choice(target_snapshot)
     print(
         f"endeavor_apc_tool_template: unsupported APC template policy {policy!r}",
         flush=True,
@@ -564,8 +398,6 @@ def apply_policy(policy: str, target_snapshot: str | Path | None) -> bool:
 __all__ = [
     "SUPPORTED_TEMPLATE_POLICIES",
     "TemplatePatchError",
-    "apply_native_preserve",
-    "apply_qwen38_dflash2_tool_choice",
     "apply_policy",
     "apply_qwen35_tool_call",
     "apply_qwen36_heretic_tool_call",
@@ -573,6 +405,4 @@ __all__ = [
     "patch_qwen35_template_text",
     "patch_qwen36_heretic_template_text",
     "patch_qwen3_template_text",
-    "patch_qwen38_dflash2_template_text",
-    "validate_native_template_text",
 ]

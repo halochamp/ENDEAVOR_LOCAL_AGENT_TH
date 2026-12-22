@@ -4,7 +4,6 @@
   "legacy_model_defaults": {
     "froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit": "qwen36-heretic-35b-ar",
     "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4": "qwen35-9b-uncensored-ar",
-    "mlx-community/Qwen3.8-27B-4bit": "qwen38-27b-ar",
     "mlx-community/Qwen4-35B-A3B-4bit": "qwen4-35b-vlm-ar"
   },
   "slots": [
@@ -12,15 +11,9 @@
       "slot_id": "qwen35-9b-uncensored-ar",
       "label": "Qwen3.5 9B Uncensored · AR",
       "selectable": true,
-      "kind": "target_only",
       "target": {
         "repo_id": "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4",
         "revision": "a9e5f6d9aebfe8bae436bdd51da14dde5b1b30c9"
-      },
-      "draft": null,
-      "routing": {
-        "text": "native_ar",
-        "vision": "native_ar"
       },
       "runtime": {
         "cache_limit_bytes": 268435456,
@@ -38,15 +31,9 @@
       "slot_id": "qwen36-heretic-35b-ar",
       "label": "Qwen3.6 35B Uncensored · Low RAM · AR",
       "selectable": true,
-      "kind": "target_only",
       "target": {
         "repo_id": "froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit",
         "revision": "32939a6cef2750f18ccf352443f22f2e4dfe3613"
-      },
-      "draft": null,
-      "routing": {
-        "text": "native_ar",
-        "vision": "native_ar"
       },
       "runtime": {
         "apc": "native",
@@ -58,22 +45,17 @@
         "repetition_penalty": 1.05,
         "kv_bits": null,
         "cache_limit_bytes": 268435456,
-        "apc_memory_max_gb": 4
+        "apc_memory_max_gb": 4,
+        "apc_base_prefix_disk": true
       }
     },
     {
       "slot_id": "qwen36-heretic-35b-stream",
       "label": "Qwen3.6 35B Uncensored · SSD Stream",
       "selectable": true,
-      "kind": "target_only",
       "target": {
         "repo_id": "froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit",
         "revision": "32939a6cef2750f18ccf352443f22f2e4dfe3613"
-      },
-      "draft": null,
-      "routing": {
-        "text": "native_ar",
-        "vision": "native_ar"
       },
       "runtime": {
         "apc": "native",
@@ -90,87 +72,20 @@
         "expert_slots": 64,
         "expert_idle_slots": 8,
         "expert_idle_s": 1800,
-        "prefill_floor_tps": 100,
         "expert_async_eval": false,
-        "apc_memory_max_gb": 4
-      }
-    },
-    {
-      "slot_id": "qwen38-27b-ar",
-      "label": "Qwen3.8 27B · AR",
-      "selectable": true,
-      "kind": "target_only",
-      "target": {
-        "repo_id": "mlx-community/Qwen3.8-27B-4bit",
-        "revision": "10c35caafbb80f7dc6a7a432cdd11af10a6d4818"
-      },
-      "draft": null,
-      "routing": {
-        "text": "native_ar",
-        "vision": "native_ar"
-      },
-      "runtime": {
-        "apc": "native",
-        "apc_enabled": true,
-        "apc_exact_cache_entries": 2,
-        "apc_memory_max_gb": 9,
-        "apc_template_policy": "native_preserve",
-        "vision_offload": true,
-        "block_unused_libs": true,
-        "kv_bits": null,
-        "prefill_floor_tps": 300,
-        "cache_limit_bytes": 268435456
-      }
-    },
-    {
-      "slot_id": "qwen38-27b-dflash2",
-      "label": "Qwen3.8 27B · DFlash2",
-      "selectable": true,
-      "kind": "target_plus_draft",
-      "target": {
-        "repo_id": "mlx-community/Qwen3.8-27B-4bit",
-        "revision": "10c35caafbb80f7dc6a7a432cdd11af10a6d4818"
-      },
-      "draft": {
-        "engine": "mlx_vlm_dflash2",
-        "repo_id": "SSSAMMMM/Qwen3.8-27B-DFlash2-MLX-4bit",
-        "revision": "c3417cd3f778367857254fbf3a2899c8058a0ce2",
-        "load_bits": null,
-        "block_size": 5
-      },
-      "routing": {
-        "text": "speculative",
-        "vision": "speculative"
-      },
-      "runtime": {
-        "draft_kind": "dflash2",
-        "draft_block_size": 5,
-        "draft_min_block_size": 3,
-        "cache_limit_bytes": 0,
-        "apc": "native",
-        "apc_enabled": true,
-        "apc_exact_cache_entries": 2,
-        "apc_memory_max_gb": 9,
-        "apc_template_policy": "qwen38_dflash2_tool_choice",
-        "vision_offload": true,
-        "block_unused_libs": true,
-        "kv_bits": null,
-        "prefill_floor_tps": 300
+        "apc_memory_max_gb": 4,
+        "apc_base_prefix_disk": true,
+        "expert_gpu_resolve": true,
+        "expert_prefill_reuse": true
       }
     },
     {
       "slot_id": "qwen4-35b-vlm-ar",
       "label": "Qwen4 35B · Low RAM (mlx-vlm 0.8.4)",
       "selectable": true,
-      "kind": "target_only",
       "target": {
         "repo_id": "mlx-community/Qwen4-35B-A3B-4bit",
         "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
-      },
-      "draft": null,
-      "routing": {
-        "text": "native_ar",
-        "vision": "native_ar"
       },
       "runtime": {
         "server_env": "mlx_vlm084",
@@ -187,22 +102,18 @@
         "kv_bits": null,
         "keep_tool_schema_order": true,
         "compact_on_base_prefix": true,
-        "apc_memory_max_gb": 4
+        "apc_memory_max_gb": 4,
+        "apc_base_prefix_disk": true,
+        "reasoning_efforts": ["off", "low", "high", "xhigh"]
       }
     },
     {
       "slot_id": "qwen4-35b-vlm-stream",
       "label": "Qwen4 35B · SSD Stream (mlx-vlm 0.8.4)",
       "selectable": true,
-      "kind": "target_only",
       "target": {
         "repo_id": "mlx-community/Qwen4-35B-A3B-4bit",
         "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
-      },
-      "draft": null,
-      "routing": {
-        "text": "native_ar",
-        "vision": "native_ar"
       },
       "runtime": {
         "server_env": "mlx_vlm084",
@@ -223,9 +134,12 @@
         "expert_slots": 64,
         "expert_idle_slots": 8,
         "expert_idle_s": 1800,
-        "prefill_floor_tps": 100,
         "expert_async_eval": false,
-        "apc_memory_max_gb": 4
+        "apc_memory_max_gb": 4,
+        "apc_base_prefix_disk": true,
+        "reasoning_efforts": ["off", "low", "high", "xhigh"],
+        "expert_gpu_resolve": true,
+        "expert_prefill_reuse": true
       }
     }
   ]

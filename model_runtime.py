@@ -170,8 +170,8 @@ def _server_env(model: str, slot=None) -> dict[str, str]:
 
     APC settings come from the model registry rather than repo-ID branches, so
     a future model inherits the same owner lifecycle by declaring its native
-    APC contract in model_registry.json; a slot's own runtime values (e.g. a
-    DFlash2 slot's APC memory ceiling) win. Shared MAX never receives these values.
+    APC contract in model_registry.json; a slot's own runtime values (e.g. its
+    APC memory ceiling) win. Shared MAX never receives these values.
     """
     from model_registry import get_native_apc_contract
 
@@ -192,6 +192,11 @@ def _server_env(model: str, slot=None) -> dict[str, str]:
         env.pop("APC_MEMORY_MAX_GB", None)
     else:
         env["APC_MEMORY_MAX_GB"] = f"{float(memory_max_gb):g}"
+    # The launcher passes a repo id. Online, mlx-vlm asks the Hub for its newest `main` at every start and moves the local
+    # refs/main there; after a model's author had updated it, the next start was refused ("not the pinned main ref").
+    # The launcher checks that the pinned files are on this Mac before it loads them, so nothing has to be downloaded.
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
     return env
 
 
@@ -342,7 +347,7 @@ def _ensure_model_server_locked(
             health = probe_model_health(port=target_port)
         except Exception:
             health = {}
-        # Same model served another way (AR vs SSD Stream vs DFlash2) is a restart.
+        # Same model served another way (AR vs SSD Stream) is a restart.
         if (
             health.get("status") == "healthy"
             and str(health.get("loaded_model") or "") == model

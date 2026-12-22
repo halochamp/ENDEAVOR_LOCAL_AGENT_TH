@@ -792,8 +792,7 @@ def main() -> None:
             config.get_model(),
             len(active_tools),
             online=online,
-            thinking_budget=config.get_thinking_budget(),
-            thinking_label=config.get_thinking_budget_label(),
+            thinking=config.get_thinking_text(),
         )
 
     def _apply_runtime_selection(
@@ -826,9 +825,13 @@ def main() -> None:
             "model_changed", "thinking_budget_changed", "server_port_changed",
         )):
             _rebuild_for_runtime_change()
+            if changed.get("model_changed") or (changed.get("thinking_budget_changed") and config.get_reasoning_effort()):
+                # Another model, or another level where the level is part of the prompt: prepare that prompt now.
+                _warm_llm_ready.clear()
+                _threading.Thread(target=_warm_llm_cache, daemon=True).start()
         print(
             f" {C_GREEN}✓ Runtime:{R} {config.get_model_label()} · "
-            f"Think {config.get_thinking_budget_label()} · {config.get_thinking_budget()} · "
+            f"Think {config.get_thinking_text()} · "
             f"{config.get_server_mode()} :{config.get_server_port()}\n"
         )
         return "applied"
@@ -878,8 +881,7 @@ def main() -> None:
         if _sync_runtime_config_from_disk():
             print(
                 f" {C_META}↻ synced Electron runtime config:{R} "
-                f"{config.get_model_label()} · Think {config.get_thinking_budget_label()} · "
-                f"{config.get_thinking_budget()} · {config.get_server_mode()} :{config.get_server_port()}\n"
+                f"{config.get_model_label()} · Think {config.get_thinking_text()} · {config.get_server_mode()} :{config.get_server_port()}\n"
             )
         if user_settings.internet_online() != online:  # changed in the desktop app's Settings
             if _set_internet(user_settings.internet_online()):

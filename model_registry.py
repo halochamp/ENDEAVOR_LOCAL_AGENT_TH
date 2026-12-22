@@ -15,14 +15,11 @@ from typing import Any
 
 REGISTRY_PATH = Path(__file__).with_name("model_registry.json")
 SCHEMA_VERSION = 1
-# Policies scripts/apc_tool_call_template_patch.py knows how to apply. A slot may
-# override its model's policy (DFlash2 slots use qwen38_dflash2_tool_choice).
+# Policies scripts/apc_tool_call_template_patch.py knows how to apply. A slot may override its model's policy.
 SUPPORTED_APC_TEMPLATE_POLICIES = frozenset({
     "qwen36_heretic_tool_call",
     "qwen35_tool_call",
     "qwen3_tool_call",
-    "native_preserve",
-    "qwen38_dflash2_tool_choice",
     "qwen4_native",
 })
 

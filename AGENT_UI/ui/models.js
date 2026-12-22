@@ -30,7 +30,7 @@
   }
 
   // "Qwen4 35B · SSD Stream (mlx-vlm 0.8.4)" -> "SSD Stream": two ways to run one model must not look the same
-  const variantName = (v) => v.label.split(' · ').slice(1).join(' · ').replace(/ \(mlx-vlm [^)]*\)/, '') || v.acceleration
+  const variantName = (v) => v.label.split(' · ').slice(1).join(' · ').replace(/ \(mlx-vlm [^)]*\)/, '')
 
   function remaining(s) {
     if (s < 60) return 'ไม่ถึง 1 นาที'

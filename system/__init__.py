@@ -22,7 +22,6 @@ log = logging.getLogger(__name__)
 
 MODEL_PROMPT_MODULES = {
     "TheCluster/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-MLX-mxfp4": "qwen35_9b_uncensored",
-    "mlx-community/Qwen3.8-27B-4bit": "qwen38_27b",
     "froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit": "qwen36_35b_heretic",
     "mlx-community/Qwen4-35B-A3B-4bit": "qwen4_35b",
 }

@@ -215,8 +215,7 @@ def print_header(
     tool_count: int,
     online: bool = True,
     *,
-    thinking_budget: int | None = None,
-    thinking_label: str = "",
+    thinking: str = "",
 ) -> None:
     short = model.split("/")[-1]
     net = f"\033[38;5;82m● online{R}" if online else f"\033[38;5;196m● offline{R}"
@@ -228,9 +227,8 @@ def print_header(
     pad_title = max(0, inner - len(_title_txt))
     pad_model = max(0, inner - len("  Model  ") - len(short))
     think_text = ""
-    if thinking_budget is not None:
-        label = thinking_label.strip()
-        think_text = f"  Think  {label + ' · ' if label else ''}{thinking_budget}"
+    if thinking:
+        think_text = f"  Think  {thinking}"
     pad_think = max(0, inner - len(think_text))
     pad_power = max(0, inner - len(_power_txt))
     pad_license = max(0, inner - len(_license_txt))
@@ -241,8 +239,7 @@ def print_header(
     print(f" {C_DIM}║{R}  {C_META}Model  {R}{BOLD}{C_AGENT}{short}{R}"
           f"{C_DIM}{'':>{pad_model}}║{R}")
     if think_text:
-        print(f" {C_DIM}║{R}  {C_META}Think  {R}{BOLD}{C_AGENT}"
-              f"{thinking_label + ' · ' if thinking_label else ''}{thinking_budget}{R}"
+        print(f" {C_DIM}║{R}  {C_META}Think  {R}{BOLD}{C_AGENT}{thinking}{R}"
               f"{C_DIM}{'':>{pad_think}}║{R}")
     print(f" {C_DIM}║{R}  {C_META}Powered by {R}{C_HEADER}HaloChamp{R}"
           f"  {C_META}champoomwat@gmail.com{R}"
@@ -443,6 +440,15 @@ def print_edit_access_menu(state: dict) -> None:
     print()
 
 
+def _thinking_text(settings: dict) -> str:
+    """The chosen level of a settings payload: its name alone when the model takes levels by name, else with the tokens."""
+    budget = int(settings.get("thinking_budget") or 0)
+    for item in settings.get("thinking_options", []):
+        if int(item.get("value") or 0) == budget:
+            return str(item.get("label") or "") + ("" if item.get("named") else f" · {budget}")
+    return str(budget)
+
+
 def print_runtime_settings_menu(settings: dict) -> None:
     model = str(settings.get("selected") or settings.get("model") or "")
     model_label = next(
@@ -451,13 +457,7 @@ def print_runtime_settings_menu(settings: dict) -> None:
          if item.get("value") == model),
         model.split("/")[-1],
     )
-    budget = int(settings.get("thinking_budget") or 0)
-    budget_label = next(
-        (str(item.get("label") or "")
-         for item in settings.get("thinking_options", [])
-         if int(item.get("value") or 0) == budget),
-        str(budget),
-    )
+    budget_label = _thinking_text(settings)
     lock_note = " · model locked" if settings.get("model_locked") else ""
     mode = str(settings.get("server_mode") or "standalone")
     mode_label = "Shared MAX" if mode == "shared_max" else "Standalone"
@@ -467,7 +467,7 @@ def print_runtime_settings_menu(settings: dict) -> None:
     print(f"   {BOLD}{C_HEADER}Model / Think Budget / Port{R}")
     print(f"   {C_META}Mode:{R}  {C_AGENT}{mode_label}{R}")
     print(f"   {C_META}Model:{R} {C_AGENT}{model_label}{R}{C_DIM}{lock_note}{R}")
-    print(f"   {C_META}Think:{R} {C_AGENT}{budget_label} · {budget}{R}")
+    print(f"   {C_META}Think:{R} {C_AGENT}{budget_label}{R}")
     print(f"   {C_META}Port:{R}  {C_AGENT}:{port}{R}")
     print()
     print(f"   {C_ORANGE}[1]{R} เปลี่ยน Model")
@@ -486,7 +486,7 @@ def print_runtime_choices(title: str, options: list[dict], current: object) -> N
         value = item.get("value")
         label = str(item.get("label") or value or "")
         suffix = f" {C_GREEN}✓ current{R}" if value == current else ""
-        detail = f" · {value}" if title == "Think Budget" else ""
+        detail = f" · {value}" if title == "Think Budget" and not item.get("named") else ""
         print(f"   {C_ORANGE}[{idx}]{R} {label}{C_META}{detail}{R}{suffix}")
     print(f"   {C_ORANGE}[b]{R} Back")
     print(f" {C_DIM}{'─' * (WIDTH - 2)}{R}")
@@ -548,7 +548,6 @@ def print_runtime_status(settings: dict, server: dict, control: dict) -> None:
     shared = settings.get("server_mode") == "shared_max"
     mode = "Shared MAX (read-only)" if shared else "Standalone"
     model = str(settings.get("model") or "unknown")
-    budget = settings.get("thinking_budget", "unknown")
     port = settings.get("server_port", "unknown")
     owner = str(server.get("owner") or ("agent_max_vlm" if shared else "agent_th"))
     state = str(server.get("state") or "unknown")
@@ -563,7 +562,7 @@ def print_runtime_status(settings: dict, server: dict, control: dict) -> None:
     print(f" {C_DIM}{'─' * (WIDTH - 2)}{R}")
     print(f"   {BOLD}{C_HEADER}Runtime{R} · {mode}")
     print(f"   Model: {model}")
-    print(f"   Think Budget: {budget}")
+    print(f"   Think Budget: {_thinking_text(settings)}")
     print(f"   Port: :{port} · owner: {owner}")
     print(f"   Server: {health} ({state}) · loaded model: {loaded}")
     if shared:

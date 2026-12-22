@@ -122,7 +122,7 @@ test('a complete model whose refs/main was moved by another tool is repaired by 
   const env = { ...process.env, HUGGINGFACE_HUB_CACHE: hf, AGENT_TH_UI_STATE: path.join(tmp, 'state') }
   const code = `import sys; sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'tools'))}); import models as m
 from pathlib import Path
-slot = next(s for s in m.model_slots.current_registry().slots if s.slot_id == "qwen38-27b-ar")
+slot = next(s for s in m.model_slots.current_registry().slots if s.slot_id == "qwen4-35b-vlm-ar")
 ref = m.model_slots._repo_cache_dir(m.cache_root(), slot.target.repo_id) / "refs" / "main"
 ref.parent.mkdir(parents=True); ref.write_text("newer")
 def preflight(s):
@@ -215,7 +215,7 @@ test('the ways to run one model have different names on its card', () => {
   const seen = new Map()
   for (const slot of JSON.parse(fs.readFileSync(path.join(ROOT, '..', 'model_slots.json'), 'utf8')).slots) {
     const names = seen.get(slot.target.repo_id) || []
-    const name = variantName({ label: slot.label, acceleration: '' })
+    const name = variantName({ label: slot.label })
     assert.ok(name && !name.includes('mlx-vlm') && !names.includes(name), `${slot.label} -> "${name}"`)
     seen.set(slot.target.repo_id, [...names, name])
   }

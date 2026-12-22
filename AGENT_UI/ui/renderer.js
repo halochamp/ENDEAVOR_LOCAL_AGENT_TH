@@ -2486,7 +2486,7 @@ function applyRuntimeSettings(ev) {
     think.replaceChildren(...runtimeSettings.thinking_options.map(opt => {
       const item = document.createElement('option')
       item.value = String(Number(opt.value))
-      item.textContent = `${String(opt.label || '')} · ${Number(opt.value)}`
+      item.textContent = opt.named ? String(opt.label || '') : `${String(opt.label || '')} · ${Number(opt.value)}`
       return item
     }))
     think.value = preservePendingSelection

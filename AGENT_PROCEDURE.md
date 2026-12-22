@@ -123,7 +123,16 @@ exactly the same bytes. So:
   (`react.render_turn_notes`) and never rewritten in a later turn; `HumanMessage.content` stays what the user typed;
 - old messages are dropped in one large cut, not a little every turn, and the cut is a pure function of the messages;
 - helper requests (summary, planner, profile) use the background tenant, so they cannot evict the conversation's snapshots;
-- a new model slot needs `cache_limit_bytes` and an `apc_memory_max_gb` larger than its snapshot, else reuse is refused.
+- a new model slot needs `cache_limit_bytes` and an `apc_memory_max_gb` larger than its snapshot, else reuse is refused;
+- `apc_base_prefix_disk` keeps the processed system prompt + tool schemas on SSD (`scripts/base_prefix_disk.py`): only the
+  tokens before the first user message of the main tenant. Never let conversation text move in front of that point, and
+  never widen what is written;
+- `reasoning_efforts` lists the levels the model's chat template knows (leading `off` = thinking can be switched off). The
+  level is text at the start of the prompt, so changing it prepares the prompt again.
+
+SSD Stream flags `expert_gpu_resolve` and `expert_prefill_reuse` must never change the answer: after touching
+`scripts/qwen4_expert_stream.py` or `scripts/expert_prefill.py` run `tests/test_ssd_stream.py` in both model-server
+environments and compare the text at temperature 0 with the flags on and off.
 
 Tests: `tests/test_prompt_stability.py`, `tests/test_context_budget.py`, `tests/test_apc_contract.py`. Two need a model-server
 Python (mlx-vlm), without loading a model, and are skipped elsewhere: `<server python> -I tests/test_ram_limit.py` (0.7.10 and

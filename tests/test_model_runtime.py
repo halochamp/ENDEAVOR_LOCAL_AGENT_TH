@@ -146,6 +146,11 @@ class ModelRuntimeOwnershipTests(unittest.TestCase):
         self.assertEqual(env["APC_ENABLED"], "1")
         self.assertEqual(env["APC_EXACT_CACHE_ENTRIES"], "2")
 
+    def test_the_owned_server_never_asks_the_hub(self) -> None:
+        with mock.patch.dict(runtime.os.environ, {"HF_HUB_OFFLINE": "0"}, clear=False):
+            env = runtime._server_env(config.DEFAULT_MODEL)
+        self.assertEqual((env["HF_HUB_OFFLINE"], env["TRANSFORMERS_OFFLINE"]), ("1", "1"))
+
     def test_apc_disk_tier_is_always_off_for_the_owned_server(self) -> None:
         for inherited in ("1", "true", "0", None):
             with self.subTest(inherited=inherited):
@@ -162,11 +167,11 @@ class ModelRuntimeOwnershipTests(unittest.TestCase):
         self.assertLess(body.index("apc_disk_policy.apply()"), body.index("install_owner_model_gate(owner_model)"))
         self.assertLess(body.index("apc_disk_policy.apply()"), body.index("from mlx_vlm.server import main"))
 
-    def test_apc_memory_cap_comes_only_from_the_model_contract(self) -> None:
+    def test_apc_memory_cap_comes_only_from_the_slot_or_model_contract(self) -> None:
         with mock.patch.dict(runtime.os.environ, {"APC_MEMORY_MAX_GB": "99"}, clear=False):
-            capped = runtime._server_env("mlx-community/Qwen3.8-27B-4bit")
+            capped = runtime._server_env(config.NEXT_GENERATION_MODEL, config.model_slots.get_slot("qwen4-35b-vlm-ar"))
             uncapped = runtime._server_env(config.DEFAULT_MODEL)
-        self.assertEqual(capped["APC_MEMORY_MAX_GB"], "6")
+        self.assertEqual(capped["APC_MEMORY_MAX_GB"], "4")
         # A stale value from the caller's environment must not leak into a model
         # that declares no cap.
         self.assertNotIn("APC_MEMORY_MAX_GB", uncapped)

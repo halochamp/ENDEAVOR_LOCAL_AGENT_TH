@@ -1,7 +1,7 @@
 """Small, fail-closed APC correctness patch for the TH-owned mlx-vlm server.
 
 This is intentionally limited to the generic exact-prefix hash seam.  It does
-not implement a cache, touch site-packages on disk, or know about MAX/DFlash.
+not implement a cache, touch site-packages on disk, or know about MAX.
 Background/helper tenants bypass lookup/store so they cannot evict the main
 interactive tenant's exact-prefix entries.
 """

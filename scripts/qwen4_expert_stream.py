@@ -4,8 +4,10 @@ Adapted from AiiStream Q4 (https://github.com/apirathaiya/aiistream-q4, Apache-2
 apirathaiya, used by Agent TH's ``scripts/vlm_slot_launch.py`` (``qwen4_thai_head.py`` Thai
 output-head repair, external PLE tables, lazy vision drop).
 
-Agent TH runs the CPU path only (the normal lane): the GPU-side expert resolve and its
-read-ahead from the original port were left out.
+Two optional speed-ups, both lossless (same text, only faster), each a slot flag:
+- ``expert_gpu_resolve``: a decoded token looks its experts up on the GPU (see ``_GpuResolve``);
+- ``expert_prefill_reuse``: a prompt chunk reads from SSD only what RAM does not hold yet
+  (see ``expert_prefill.py``).
 
 How it cuts resident RAM from ~18.4 GiB down to ~4 GiB:
 - Each of the 40 MoE layers has 256 routed experts (~17.5 GiB total), but every generated token
@@ -25,6 +27,7 @@ import ctypes as C
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -36,6 +39,8 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+from scripts import expert_prefill as _ep
 
 TENSORS = tuple(
     f"{proj}.{kind}"
@@ -291,7 +296,7 @@ class _Buffers:
         return [b.view(d).reshape(s) for b, d, s in zip(self.buffers, self.dtypes, self.shapes)]
 
 
-class _Pool:
+class _Pool(_ep.PrefillPool):
     """One layer's experts in ``slots`` GPU-visible slots (LRU eviction)."""
 
     def __init__(self, reader: RowReader, prefix: str, slots: int, use_native: bool):
@@ -300,7 +305,14 @@ class _Pool:
         self.buffers = _Buffers(reader, prefix, slots)
         self.metas = [reader.meta[prefix + name] for name in TENSORS]
         self.loader = None
+        # expert -> slot (-1 absent), readable by the GPU (see _GpuResolve); None until enable_slot_map(). Every place /
+        # forget / empty / resize keeps it equal to ``where``, so the old (CPU) path and the GPU path can alternate.
+        self.slot_map: mx.array | None = None
+        self.slot_view: np.ndarray | None = None
         self.lock = threading.RLock()
+        # Experts read ahead for the next layer of a prompt chunk: slot taken, bytes loading, but NOT yet in
+        # ``where`` / ``slot_view`` -- the GPU must not see a slot whose bytes are incomplete (a hit skips the wait).
+        self.pending: dict[int, int] = {}
         if use_native:
             try:
                 self.loader = _NativeLoader(self.buffers, self.metas)
@@ -308,11 +320,79 @@ class _Pool:
                 self.loader = None
         self.empty()
 
+    def enable_slot_map(self, experts: int) -> None:
+        with self.lock:
+            words = max(int(experts), 64)  # >= 64 words: smaller arrays reach a kernel in the `constant` space
+            arr = mx.zeros((words,), dtype=mx.int32)
+            mx.eval(arr)
+            view = np.asarray(arr)
+            if not view.flags.writeable or view.ctypes.data != np.asarray(arr).ctypes.data:
+                raise RuntimeError("numpy view does not share the MLX slot map")
+            self.slot_map, self.slot_view = arr, view
+            self._sync_slot_map()
+
+    def _sync_slot_map(self) -> None:
+        if self.slot_view is None:
+            return
+        self.slot_view[:] = -1
+        for expert, slot in self.where.items():
+            self.slot_view[expert] = slot
+
+    def prefetch_begin(self, experts: list[int], limit: int = 8, keep: set[int] | None = None) -> int:
+        """Start reading the first ``limit`` of ``experts`` (ranked, best first) that are not resident into slots taken from
+        the LRU end; they stay invisible to the GPU until ``publish_pending`` has waited for their bytes. Returns the number
+        of reads started."""
+        started = 0
+        with self.lock:
+            if self.slot_view is None:
+                return 0
+            for expert in experts:
+                if started >= limit:
+                    break
+                if expert in self.where or expert in self.pending or not 0 <= expert < len(self.slot_view):
+                    continue
+                if self.free:
+                    slot = self.free.pop()
+                elif self.where:
+                    victim = next((e for e in self.where if not keep or e not in keep), None)
+                    if victim is None:
+                        break
+                    slot = self.where.pop(victim)
+                    self.buffers.finish([slot])
+                    self.slot_view[victim] = -1
+                else:
+                    break
+                self._load(slot, expert)
+                self.pending[expert] = slot
+                started += 1
+        return started
+
+    def publish_pending(self) -> int:
+        """Wait for the read-ahead experts and make them resident (most recently used). A failed read frees its slot."""
+        with self.lock:
+            if not self.pending:
+                return 0
+            items, self.pending = list(self.pending.items()), {}
+            published = 0
+            for expert, slot in items:
+                try:
+                    RowReader.wait(self.buffers.loading.pop(slot, []))
+                except Exception:
+                    self.free.append(slot)
+                    continue
+                self.where[expert] = slot
+                if self.slot_view is not None:
+                    self.slot_view[expert] = slot
+                published += 1
+            return published
+
     def empty(self) -> None:
         with self.lock:
             self.buffers.finish()
+            self.pending = {}
             self.where: OrderedDict[int, int] = OrderedDict()
             self.free = list(range(self.buffers.shapes[0][0]))
+            self._sync_slot_map()
 
     def _load(self, slot: int, expert: int) -> None:
         if self.loader is not None:
@@ -337,6 +417,8 @@ class _Pool:
                 if slot is not None:
                     self.buffers.finish([slot])
                     self.free.append(slot)
+                    if self.slot_view is not None:
+                        self.slot_view[expert] = -1
 
     @property
     def slots(self) -> int:
@@ -354,6 +436,7 @@ class _Pool:
         if new_slots == self.slots:
             return len(self.where)
         old.finish()
+        self.pending = {}
         kept = list(self.where.items())[-new_slots:]  # LRU order: oldest first, newest last
         new = _Buffers(self.reader, self.prefix, new_slots)
         where: OrderedDict[int, int] = OrderedDict()
@@ -366,10 +449,13 @@ class _Pool:
         self.buffers = new
         self.where = where
         self.free = list(range(len(kept), new_slots))
+        self._sync_slot_map()
         return len(kept)
 
-    def place(self, expert: int, keep: set[int]) -> tuple[int, bool]:
+    def place(self, expert: int, keep: set[int], publish: bool = True) -> tuple[int, bool]:
         with self.lock:
+            if publish and self.pending:
+                self.publish_pending()
             slot = self.where.get(expert)
             if slot is not None:
                 self.where.move_to_end(expert)
@@ -380,8 +466,12 @@ class _Pool:
                 victim = next(e for e in self.where if e not in keep)
                 slot = self.where.pop(victim)
                 self.buffers.finish([slot])
+                if self.slot_view is not None:
+                    self.slot_view[victim] = -1
             self._load(slot, expert)
             self.where[expert] = slot
+            if self.slot_view is not None:
+                self.slot_view[expert] = slot
             return slot, False
 
 
@@ -453,8 +543,11 @@ class _StreamState:
         # Per-layer pool sizes at the ACTIVE level (a profile: early layers miss more, so they get more slots at the
         # same total RAM). Without one every pool has ``active_slots``; an idle shrink scales the profile proportionally.
         self.base_slots = list(base_slots) if base_slots else [active_slots] * len(pools)
+        self.blocks: list[Any] = []  # the MoE blocks in layer order: their routers predict the next layer's experts
         self._level = active_slots
+        self.gpu: "_GpuResolve | None" = None
         self.top_k = 8
+        self.prefill_reuse = isinstance(stacks, _ep.LayerStacks)  # slot flag ``expert_prefill_reuse``
         # Decode only: submit each layer's expert compute right away (True) or let it join the next layer's eval (False).
         # Measured 2026-12-10 on qwen4-35b-vlm-stream: False = ~+10% tok/s (fewer submits, same maths).
         self.async_decode = async_decode
@@ -494,6 +587,8 @@ class _StreamState:
 
     def _resize_all(self, slots: int, why: str) -> None:
         t = time.time()
+        if self.gpu is not None:
+            self.gpu.quiesce()  # a queued token may still be waiting for its experts: let it finish first
         kept = [pool.resize(target) for pool, target in zip(self.pools, self._targets(slots))]
         self._level = slots
         if why == "idle":
@@ -533,6 +628,311 @@ class _StreamState:
                 return False
             self._resize_all(self.idle_slots, "idle")
             return True
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# GPU-side expert resolve (slot flag ``expert_gpu_resolve``; idea from Magnitude, Apache-2.0, magnitudedev/magnitude).
+#
+# The CPU path above stops after every layer: ``mx.eval(indices)`` -> CPU looks the experts up / loads the missing ones ->
+# the slots go back to the GPU. That is 40 CPU<->GPU round trips per token plus the host time to build the next layer's
+# graph while the GPU idles. Here the lookup runs on the GPU: one tiny kernel reads the router's indices and the pool's
+# expert->slot map, posts the experts it lacks to a mailbox the host can see, and spins until the host answers. A worker
+# thread reads the mailbox, loads the missing experts into the pool, updates the slot map and writes the answer word.
+# The main thread therefore never blocks inside a layer: it queues the whole token and the GPU waits only for real misses.
+#
+# Facts this relies on (measured 2026-12-11, MLX 0.32.5, M5; plain / atomic / coherent(device) accesses do NOT work):
+#   * the host and a RUNNING kernel see each other's words only through ``volatile coherent(system) device`` pointers with
+#     system-scope fences; shared storage alone orders nothing, and a host store is invisible to a plain GPU load;
+#   * a mailbox / flag array needs >= 64 words, smaller arrays reach the kernel in the ``constant`` address space;
+#   * ``np.asarray(mx_array)`` of an evaluated array is a writable view of the same memory.
+# Used only for decode with one row (B == 1, T == 1, indices.size == top_k); everything else (prefill, B > 1
+# verify) keeps the CPU path, which stays correct because every pool keeps ``slot_map`` equal to ``where``.
+# --------------------------------------------------------------------------------------------------------------------
+_GPU_HEADER = """
+#pragma METAL internals : enable
+constant metal::thread_scope system_scope = static_cast<metal::thread_scope>(3);
+inline void system_fence() {
+    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, system_scope);
+}
+"""
+_GPU_SOURCE = """
+    volatile coherent(system) device uint* rw = (volatile coherent(system) device uint*)(&req[0]);
+    volatile coherent(system) device uint* fl = (volatile coherent(system) device uint*)(&flag[0]);
+    volatile coherent(system) device int* sm = (volatile coherent(system) device int*)(&slot_map[0]);
+    uint sq = seq[0]; uint lay = layer[0]; uint kk = kcount[0]; uint maxs = maxspin[0];
+    uint tag = (sq & 0xFFFFu) << 16;
+    uint n = 0u;
+    for (uint i = 0u; i < kk; i++) {
+        uint e = uint(idx[i]);
+        rw[16u + i] = e | tag;
+        if (sm[e] < 0) { n++; }
+    }
+    rw[2] = lay | tag;
+    rw[1] = n | tag;
+    system_fence();
+    rw[0] = sq;                                    // publish: the host reads the payload only after this word
+    system_fence();
+    uint spins = 0u; uint st = 0u;                 // st: 0 answered / nothing to wait for, 1 timed out, 2 aborted by host
+    if (n > 0u) {
+        st = 1u;
+        while (spins < maxs) {
+            system_fence();
+            if (fl[0] == sq) { st = 0u; break; }
+            if (fl[1] == sq) { st = 2u; break; }
+            spins++;
+        }
+        if (st == 1u) { rw[3] = sq; system_fence(); }   // timeout: tell the host a token may be wrong (an abort is reported by the host's own error)
+    }
+    out[0] = n; out[1] = spins; out[2] = st;
+"""
+_GPU_MAX_K = 16          # mailbox payload words 16..31
+
+
+def _gpu_spin_bound() -> int:
+    """How many spins a layer's kernel waits for the host before it gives up. Measured: 0.26 us per spin on an M5,
+    so the default 4,000,000 is ~1 s (a real answer takes < 1 ms; the bound only matters when the host is stuck or
+    starved, and a wrong 'gave up' costs the whole answer, so it is generous). Cap 20,000,000 (~5 s)."""
+    try:
+        return max(1000, min(20_000_000, int(os.environ.get("ENDEAVOR_EXPERT_GPU_SPIN", "4000000"))))
+    except ValueError:
+        return 4000000
+
+
+def gpu_resolve_requested(slot_flag: bool) -> bool:
+    """The slot flag, unless ENDEAVOR_EXPERT_GPU_RESOLVE=0/1 overrides it (A/B tests)."""
+    env = os.environ.get("ENDEAVOR_EXPERT_GPU_RESOLVE", "").strip()
+    if env in ("0", "1"):
+        return env == "1"
+    return bool(slot_flag)
+
+
+class _GpuResolve:
+    """Mailbox + worker thread behind the GPU path (one per model; one request is outstanding at a time because each
+    layer's kernel waits for its answer before the next layer can start)."""
+
+    _kernel = None
+
+    def __init__(self, state: "_StreamState", experts: int, top_k: int):
+        if not 1 <= top_k <= _GPU_MAX_K:
+            raise ValueError(f"top_k {top_k} outside 1..{_GPU_MAX_K}")
+        self.state = state
+        self.experts = experts
+        self.top_k = top_k
+        self.spin = _gpu_spin_bound()
+        self.mail = self._words(64)
+        self.flag = self._words(64)
+        self.mail_v = np.asarray(self.mail)
+        self.flag_v = np.asarray(self.flag)
+        self.seq = 0
+        self.error: BaseException | None = None
+        self.requests = self.waits = self.mismatches = self.errors = self.timeouts = 0
+        self.thread: threading.Thread | None = None
+        self.stop_flag = threading.Event()
+        self.busy = False
+        self.last_active = 0.0
+        self._consts = {
+            "k": mx.array([top_k], dtype=mx.uint32),
+            "spin": mx.array([self.spin], dtype=mx.uint32),
+            "zero": mx.array(0, dtype=mx.uint32),
+        }
+        for pool in state.pools:
+            pool.enable_slot_map(experts)
+        self._self_test()
+
+    @staticmethod
+    def _words(n: int) -> mx.array:
+        a = mx.zeros((n,), dtype=mx.uint32)
+        mx.eval(a)
+        view = np.asarray(a)
+        if not view.flags.writeable or view.ctypes.data != np.asarray(a).ctypes.data:
+            raise RuntimeError("numpy view does not share the MLX mailbox")
+        return a
+
+    @classmethod
+    def kernel(cls):
+        if cls._kernel is None:
+            cls._kernel = mx.fast.metal_kernel(
+                name="endeavor_resolve_wait",
+                input_names=["idx", "slot_map", "req", "flag", "seq", "layer", "kcount", "maxspin"],
+                output_names=["out"], header=_GPU_HEADER, source=_GPU_SOURCE)
+        return cls._kernel
+
+    def _launch(self, idx: mx.array, slot_map: mx.array, layer: int) -> mx.array:
+        self.seq = self.seq % 0xFFFFFFFE + 1
+        return self.kernel()(
+            inputs=[idx.reshape(-1), slot_map, self.mail, self.flag, mx.array([self.seq], dtype=mx.uint32),
+                    mx.array([layer], dtype=mx.uint32), self._consts["k"], self._consts["spin"]],
+            output_shapes=[(3,)], output_dtypes=[mx.uint32], grid=(1, 1, 1), threadgroup=(1, 1, 1))[0]
+
+    def _self_test(self) -> None:
+        """Run the kernel twice before the model is used: (1) nothing missing, it must not wait; (2) every expert missing,
+        a helper thread answers through the mailbox WHILE the kernel runs. (2) proves the host/GPU words really cross
+        under this OS and MLX; if it does not, loading fails here and the caller keeps the CPU path."""
+        probe = mx.array(np.arange(self.top_k, dtype=np.uint32))
+        words = max(self.experts, 64)
+        out = self._launch(probe, mx.zeros((words,), dtype=mx.int32), 0)
+        mx.eval(out)
+        got = [int(v) for v in np.asarray(out)]
+        if got[0] != 0 or got[2] != 0:
+            raise RuntimeError(f"gpu resolve self-test 1: unexpected kernel result {got}")
+        if int(self.mail_v[0]) != self.seq or (int(self.mail_v[16]) >> 16) != (self.seq & 0xFFFF):
+            raise RuntimeError("gpu resolve self-test 1: the host did not see the kernel's mailbox writes")
+
+        missing = mx.full((words,), -1, dtype=mx.int32)
+        out = self._launch(probe, missing, 0)
+        seq, seen = self.seq, {}
+
+        def answer() -> None:
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if int(self.mail_v[0]) == seq:
+                    seen["n"] = int(self.mail_v[1]) & 0xFFFF
+                    self.flag_v[0] = seq
+                    return
+                time.sleep(0)
+
+        helper = threading.Thread(target=answer, daemon=True)
+        helper.start()
+        t0 = time.time()
+        mx.eval(out)
+        helper.join(5)
+        got = [int(v) for v in np.asarray(out)]
+        if got[0] != self.top_k or got[2] != 0 or seen.get("n") != self.top_k:
+            raise RuntimeError(f"gpu resolve self-test 2: handshake failed (kernel {got}, host saw {seen}, "
+                               f"{time.time() - t0:.2f}s)")
+        self.mail_v[3] = 0
+        self.flag_v[:] = 0
+
+    # ---- main thread
+    def start(self) -> None:
+        if self.thread is not None and self.thread.is_alive():
+            return
+        if sys.getswitchinterval() > 2e-4:
+            self._old_switch = sys.getswitchinterval()
+            sys.setswitchinterval(2e-4)  # the worker must get the GIL within ~0.2 ms while the main thread builds graphs
+        self.stop_flag.clear()
+        self.thread = threading.Thread(target=self._run, name="expert-gpu-resolve", daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_flag.set()
+        if self.thread is not None:
+            self.thread.join(2.0)
+        old = getattr(self, "_old_switch", None)
+        if old is not None:
+            sys.setswitchinterval(old)
+            self._old_switch = None
+
+    def check(self) -> None:
+        """Raise what the worker or a kernel reported since the last call (called before a token's next layer)."""
+        err, self.error = self.error, None
+        if err is not None:
+            raise RuntimeError(f"expert streaming (GPU resolve) failed: {type(err).__name__}: {err}") from err
+        if int(self.mail_v[3]) != 0:
+            self.mail_v[3] = 0
+            self.timeouts += 1
+            raise RuntimeError("expert streaming (GPU resolve): a layer gave up waiting for the host; "
+                               "that token may be wrong")
+
+    def resolve(self, indices: mx.array, pool: "_Pool", layer: int) -> mx.array:
+        """Lazy slots for ``indices``: queues the wait kernel and the slot lookup; nothing is evaluated here."""
+        self.check()
+        self.start()
+        gate = self._launch(indices, pool.slot_map, layer)
+        dep = mx.minimum(gate[0], self._consts["zero"]).astype(indices.dtype)  # == 0, orders the lookup after the wait
+        return mx.take(pool.slot_map, indices + dep).astype(mx.uint32)
+
+    def quiesce(self) -> None:
+        """Before a pool is resized: let queued GPU work (and the requests it still posts) finish."""
+        if self.thread is None:
+            return
+        if hasattr(mx, "synchronize"):
+            mx.synchronize()
+        deadline = time.time() + 2.0
+        while self.busy and time.time() < deadline:
+            time.sleep(0.0005)
+
+    # ---- worker thread
+    def _read_request(self, seq: int) -> tuple[int, int, list[int]] | None:
+        """The request ``seq`` published, or None when a newer one has replaced it (an earlier layer timed out and the
+        GPU moved on). Payload words carry ``seq`` in their high half, so a half-written mailbox is never trusted."""
+        tag = seq & 0xFFFF
+        deadline = time.time() + 0.05
+        while True:
+            if int(self.mail_v[0]) != seq:
+                return None
+            n_word, lay_word = int(self.mail_v[1]), int(self.mail_v[2])
+            words = [int(w) for w in self.mail_v[16:16 + self.top_k]]
+            if (n_word >> 16) == tag and (lay_word >> 16) == tag and all((w >> 16) == tag for w in words):
+                return n_word & 0xFFFF, lay_word & 0xFFFF, [w & 0xFFFF for w in words]
+            if time.time() > deadline:
+                raise RuntimeError(f"mailbox payload for request {seq} never became consistent")
+            time.sleep(0)
+
+    def _handle(self, seq: int) -> None:
+        try:
+            req = self._read_request(seq)
+        except BaseException as exc:                           # noqa: BLE001
+            self.errors += 1
+            self.error = exc
+            self.flag_v[1] = seq
+            return
+        if req is None:
+            return
+        n, layer, wanted = req
+        pool = self.state.pools[layer]
+        loaded: list[int] = []
+        try:
+            with pool.lock:
+                keep, slots = set(wanted), []
+                # 1) start the demand reads first, so they run in parallel with the read-ahead still in flight
+                for expert in dict.fromkeys(wanted):
+                    if expert in pool.where or expert in pool.pending:
+                        continue
+                    pool.place(expert, keep, publish=False)
+                    loaded.append(expert)
+                    self.state.misses += 1
+                # 2) the read-ahead experts of this layer become resident (waits only for what is still loading)
+                pool.publish_pending()
+                started = set(loaded)
+                for expert in wanted:
+                    slot, hit = pool.place(expert, keep)
+                    slots.append(slot)
+                    if hit and expert not in started:
+                        self.state.hits += 1
+                jobs = [j for s in slots for j in pool.buffers.loading.pop(s, [])]
+            pool.reader.wait(jobs)
+        except BaseException as exc:                           # noqa: BLE001 - reported to the main thread
+            pool.forget(loaded)                                # never serve a half-read expert from the pool later
+            self.errors += 1
+            self.error = exc
+            self.flag_v[1] = seq                               # release the kernel: its token is lost, the next call raises
+            return
+        self.requests += 1
+        if len(loaded) != n:
+            self.mismatches += 1
+        if n > 0:
+            self.waits += 1
+            self.flag_v[0] = seq                               # the answer: the slot map already holds the new slots
+
+    def _run(self) -> None:
+        last = int(self.mail_v[0])
+        self.last_active = time.time()
+        while not self.stop_flag.is_set():
+            seq = int(self.mail_v[0])
+            if seq != last:
+                self.busy = True
+                try:
+                    self._handle(seq)
+                finally:
+                    last = seq
+                    self.busy = False
+                    self.last_active = time.time()
+                continue
+            if time.time() - self.last_active > 0.05:
+                time.sleep(0.0005)                             # idle: poll gently; the first layer of a token waits <1 ms
+            else:
+                time.sleep(0)                                  # active decode: poll hot, yielding the GIL
 
 
 class StreamingSwitchGLU(nn.Module):
@@ -599,16 +999,21 @@ class StreamingSwitchGLU(nn.Module):
         # (prefill) or a batch wider than the pool reads directly from SSD.
         state = self._state
         pool = state.pools[self._layer]
+        if (state.gpu is not None and x.ndim == 3 and x.shape[0] == 1 and x.shape[1] == 1
+                and indices.size == state.top_k):
+            return self._forward_gpu(x, indices, pool)
         wanted: list[int] = []
         if x.ndim == 3 and x.shape[1] == 1:
             mx.eval(indices)
             wanted = np.array(indices).reshape(-1).tolist()
         if not wanted or len(set(wanted)) > pool.buffers.shapes[0][0]:
+            if state.prefill_reuse:
+                return self._forward_host(x, indices, pool)
             out = self._whole_stack(x, indices) if x.shape[:2] != (1, 1) else None
             return out if out is not None else self._direct(x, indices)
         keep, slots, loaded = set(wanted), [], []
         try:
-            with pool.lock:
+            with pool.lock:  # the GPU path's worker places into the same pool; a decode here follows its last request
                 for expert in wanted:
                     slot, hit = pool.place(expert, keep)
                     slots.append(slot)
@@ -629,6 +1034,72 @@ class StreamingSwitchGLU(nn.Module):
         out = self._project(self._activation(x_up, x_gate), down, idx, False).squeeze(-2)
         if state.async_decode:
             mx.async_eval(out)
+        return out
+
+    def _forward_host(self, x: mx.array, indices: mx.array, pool: "_Pool") -> mx.array:
+        """A prompt chunk served from RAM where possible (slot flag ``expert_prefill_reuse``, see ``expert_prefill``)."""
+        state, layer = self._state, self._layer
+        if layer == 0:
+            mx.synchronize()  # the previous pass may still be computing from these buffers
+            if state.gpu is not None:
+                state.gpu.quiesce()
+        ahead = None
+        if x.shape[1] > 8 and layer + 1 < state.layers:
+            scores = state.blocks[layer + 1].gate(x).astype(mx.float32)
+            ahead = mx.argpartition(-scores, kth=state.top_k - 1, axis=-1)[..., : state.top_k]
+        mx.eval(indices) if ahead is None else mx.eval(indices, ahead)
+        experts = state.stacks.experts
+        ids = np.array(indices).reshape(-1)
+        ranked = _ep.rank_experts(ids, experts)
+        if len(ranked) <= pool.slots and state.stacks.holds[layer % 2] != layer:
+            slot_of, read = pool.place_many(ranked)
+            buffers, lut = pool.buffers, np.zeros(experts, dtype=np.uint32)
+            lut[ranked] = [slot_of[e] for e in ranked]
+            idx = mx.array(lut[ids].reshape(indices.shape))
+        else:
+            buffers, read = state.stacks.fill(layer, ranked, pool)
+            idx = indices
+        state.misses += read
+        state.hits += len(ranked) - read
+
+        a = buffers.arrays()
+        gate, up, down = a[0:3], a[3:6], a[6:9]
+        h = mx.expand_dims(x, (-2, -3))
+        block = indices.size >= 64 and indices.size // experts >= 4  # same kernel choice as ``_whole_stack`` / ``_direct``
+        order = None
+        if block:
+            h, idx, order = _gather_sort(h, idx)
+        x_up = self._project(h, up, idx, block)
+        x_gate = self._project(h, gate, idx, block)
+        out = self._project(self._activation(x_up, x_gate), down, idx, block)
+        if order is not None:
+            out = _scatter_unsort(out, order, indices.shape)
+        out = out.squeeze(-2)
+        mx.async_eval(out)
+        if ahead is not None:
+            # The next layer's buffer was last read by layer L-1, whose output ``indices`` above already depended on.
+            guess = _ep.rank_experts(np.array(ahead).reshape(-1), experts)
+            nxt = state.pools[layer + 1]
+            if len(guess) <= nxt.slots * 9 // 10:
+                nxt.prefetch_begin(guess[::-1], limit=len(guess), keep=set(guess))
+            else:
+                with nxt.lock:
+                    missing = [e for e in guess if e not in nxt.where and e not in nxt.pending]
+                state.stacks.begin(layer + 1, missing)
+        if buffers is not pool.buffers:
+            pool.adopt(buffers, ranked)
+        return out
+
+    def _forward_gpu(self, x: mx.array, indices: mx.array, pool: "_Pool") -> mx.array:
+        """One decode row: the GPU looks the experts up and waits for the missing ones; nothing blocks here."""
+        slots = self._state.gpu.resolve(indices, pool, self._layer)
+        a = pool.buffers.arrays()
+        gate, up, down = a[0:3], a[3:6], a[6:9]
+        x = mx.expand_dims(x, (-2, -3))
+        x_up = self._project(x, up, slots, False)
+        x_gate = self._project(x, gate, slots, False)
+        out = self._project(self._activation(x_up, x_gate), down, slots, False).squeeze(-2)
+        mx.async_eval(out)  # submit now: the host goes on building the next layer while the GPU runs this one
         return out
 
 
@@ -670,10 +1141,16 @@ class ExpertStreamHandle:
             "misses": self.state.misses,
             "hit_rate": round(self.state.hits / total, 4) if total else None,
             "bytes_read": self.reader.bytes,
+            "gpu_resolve": None if self.state.gpu is None else {
+                "requests": self.state.gpu.requests, "waits": self.state.gpu.waits,
+                "mismatches": self.state.gpu.mismatches, "errors": self.state.gpu.errors,
+                "timeouts": self.state.gpu.timeouts, "spin_bound": self.state.gpu.spin},
         }
 
     def close(self) -> None:
         self._stop.set()
+        if self.state.gpu is not None:
+            self.state.gpu.stop()
         self.state.stacks.forget()
         for pool in self.state.pools:
             pool.empty()
@@ -712,7 +1189,9 @@ def install_expert_streaming(
     prefill_min_tokens: int = 8192,
     idle_s: float = 1800.0,
     async_decode: bool = True,
+    gpu_resolve: bool = False,
     slot_profile: list[int] | None = None,
+    prefill_reuse: bool = False,
 ) -> ExpertStreamHandle:
     """Replace every MoE layer's ``switch_mlp`` on ``model`` with an LRU SSD-streaming pool."""
     snap = Path(snapshot)
@@ -762,12 +1241,32 @@ def install_expert_streaming(
     prefixes = [p for _, _, p in moe_entries]
     pools = [_Pool(reader, p, slot_profile[i] if slot_profile else slots, use_native) for i, p in enumerate(prefixes)]
     native_ok = any(p.loader is not None for p in pools)
-    state = _StreamState(len(moe_entries), _Stacks(reader, prefixes, experts), pools,
+    env_reuse = os.environ.get("ENDEAVOR_EXPERT_PREFILL_REUSE", "").strip()  # 0/1 overrides the slot flag (A/B tests)
+    if env_reuse in ("0", "1"):
+        prefill_reuse = env_reuse == "1"
+    stacks: Any = _Stacks(reader, prefixes, experts)
+    if prefill_reuse:
+        stacks = _ep.LayerStacks(reader, prefixes, experts, tensors=TENSORS, make_buffers=_Buffers,
+                                 make_loader=_NativeLoader if use_native else None)
+    print(f"endeavor_expert_prefill_reuse: {'on' if prefill_reuse else 'off'}", flush=True)
+    state = _StreamState(len(moe_entries), stacks, pools,
                          active_slots=slots, idle_slots=idle_slots, idle_s=idle_s, async_decode=async_decode,
                          prefill_slots=prefill_slots, prefill_min_tokens=prefill_min_tokens,
                          base_slots=slot_profile)
 
     state.top_k = top_k
+    state.blocks = [layer.mlp for _, layer, _ in moe_entries]
+    if gpu_resolve_requested(gpu_resolve):
+        try:
+            state.gpu = _GpuResolve(state, experts, top_k)
+            print(f"endeavor_expert_gpu_resolve: on top_k={top_k} spin_bound={state.gpu.spin}", flush=True)
+        except Exception as exc:  # no coherent(system) kernels here: keep the CPU path
+            state.gpu = None
+            for pool in pools:
+                pool.slot_map = pool.slot_view = None
+            print(f"endeavor_expert_gpu_resolve: off (CPU path): {type(exc).__name__}: {exc}", flush=True)
+    else:
+        print("endeavor_expert_gpu_resolve: off", flush=True)
 
     for idx, (_layer_id, layer, prefix) in enumerate(moe_entries):
         old = layer.mlp.switch_mlp

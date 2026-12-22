@@ -22,9 +22,6 @@ class RamTableTests(unittest.TestCase):
         for repo, gib in models.RAM_GB.items():
             self.assertGreater(gib, 1.0, repo)
 
-    def test_the_27b_figure_is_the_measured_one(self) -> None:
-        self.assertAlmostEqual(models.RAM_GB["mlx-community/Qwen3.8-27B-4bit"], 31.8, delta=0.1)
-
     def test_a_model_without_a_measurement_shows_no_figure(self) -> None:
         unmeasured = [m for m in models.models() if m["id"] not in models.RAM_GB]
         for model in unmeasured:

@@ -204,7 +204,6 @@ cat <<EOF
      ที่ workspace/runtime_settings.json (override ได้ด้วย V2_RUNTIME_SETTINGS_PATH)
 
   หมายเหตุ: default คือ Qwen3.5-9B Uncensored (ใช้ได้บนเครื่อง 16GB)
-  เลือก Qwen3.8-27B ได้จาก Model settings
   Qwen3.6-35B Heretic และ Qwen4-35B เป็นตัวเลือกคุณภาพสูง; slot AR บน RAM <24GB จะเตือนก่อน download/load
   หรือเลือก slot SSD Stream ที่อ่าน expert จาก SSD แทน
   Qwen4-35B ใช้ conda env '${QWEN4_ENV_NAME}' (mlx-vlm==0.8.4) ที่ติดตั้งให้แล้ว

@@ -199,7 +199,7 @@ class Limit(unittest.TestCase):
         self.assertEqual(len(manager._exact_cache), 0)
 
     def test_storing_a_snapshot_does_not_ask_for_the_growth_room_twice(self):
-        # 27B at 85k tokens: 8.9 GiB free, a 5.3 GiB snapshot was refused because 11.2 was demanded, and
+        # A dense model at 85k tokens: 8.9 GiB free, a 5.3 GiB snapshot was refused because 11.2 was demanded, and
         # every request read the whole conversation again (minutes).
         manager, _ = self.cached()
         manager.memory_reserve_bytes, manager.memory_max_bytes = GIB // 2, 9 * GIB
@@ -212,7 +212,7 @@ class Limit(unittest.TestCase):
         self.assertFalse(manager._make_room(size, retain_bytes=size), "5 GiB free: it really does not fit")
 
     def test_memory_just_released_counts_as_free_at_once(self):
-        # 27B at 85k: the old snapshot (5.3 GiB) was dropped for the new one, but macOS still counted it
+        # A dense model at 85k: the old snapshot (5.3 GiB) was dropped for the new one, but macOS still counted it
         # (footprint 30.9, MLX held 26.5): the new one was refused as well and the conversation was left with neither.
         manager, _ = self.cached()
         manager.memory_reserve_bytes, manager.memory_max_bytes = GIB // 2, 9 * GIB

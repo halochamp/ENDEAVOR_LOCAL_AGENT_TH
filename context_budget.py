@@ -103,16 +103,11 @@ def _ram_ceiling(slot) -> int:
     share = 1.0
     if slot.runtime.get("expert_slots"):
         share = min(1.0, slot.runtime["expert_slots"] / (cfg.get("num_experts") or cfg.get("num_local_experts")))
-    weights = sum(_resident_bytes(f, share) for spec in (slot.target, slot.draft) if spec is not None
-                  for f in folder(spec).glob("*.safetensors"))
-    reading = 0                                   # a DFlash drafter keeps the output of some layers for every token it reads
-    if slot.draft is not None:
-        draft = json.loads((folder(slot.draft) / "config.json").read_text(encoding="utf-8"))
-        reading = 2 * draft["hidden_size"] * len(draft["dflash_config"]["target_layer_ids"])
+    weights = sum(_resident_bytes(f, share) for f in folder(slot.target).glob("*.safetensors"))
     limit = limit_bytes()
     other = min(max(limit // 6, _RAM_OTHER[0]), _RAM_OTHER[1])
     room = min(limit - other, gpu_bytes())        # the snapshot must also stay inside what the GPU may keep resident
-    return min(fits, int((room - weights) // (3 * per_token + reading)))
+    return min(fits, int((room - weights) // (3 * per_token)))
 
 
 def max_tokens() -> int:

@@ -70,7 +70,6 @@ class ServerRuntimeSyncTests(unittest.TestCase):
         # One menu entry per model slot; each carries its model repo.
         self.assertEqual(options["qwen35-9b-uncensored-ar"]["label"], "Qwen3.5 9B Uncensored · AR")
         self.assertEqual(options["qwen35-9b-uncensored-ar"]["model"], srv._config.DEFAULT_MODEL)
-        self.assertEqual(options["qwen38-27b-ar"]["model"], srv._config.BALANCED_VLM_MODEL)
         self.assertEqual(options["qwen36-heretic-35b-stream"]["label"], "Qwen3.6 35B Uncensored · SSD Stream")
         self.assertEqual(options["qwen36-heretic-35b-stream"]["model"], srv._config.HIGH_QUALITY_MODEL)
         self.assertEqual(options["qwen4-35b-vlm-stream"]["model"], srv._config.NEXT_GENERATION_MODEL)
@@ -214,8 +213,8 @@ class ServerRuntimeSyncTests(unittest.TestCase):
             # Qwen4 warns on a small-RAM machine; the confirmation is not what this test is about.
             switched = asyncio.run(srv._apply_runtime_settings(other, 1024, "standalone", 8085,
                                                                confirmed_low_ram=True))
-            budget_only = asyncio.run(srv._apply_runtime_settings(other, 512, "standalone", 8085,
-                                                                  confirmed_low_ram=True))
+            level_only = asyncio.run(srv._apply_runtime_settings(other, 256, "standalone", 8085,
+                                                                 confirmed_low_ram=True))
         self.assertEqual(switched["switch_state"], "ready")
         self.assertEqual(switched["model_label"], cfg.SLOT_LABELS["qwen4-35b-vlm-ar"])
         self.assertEqual(switched["base_prompt"]["file"], "system/qwen4_35b.py")
@@ -223,10 +222,24 @@ class ServerRuntimeSyncTests(unittest.TestCase):
         self.assertEqual(len(switched["base_prompt"]["sha12"]), 12)
         self.assertIs(switched["base_prompt"]["ready"], True)       # the real warm result is reported
         self.assertEqual(switched["base_prompt"]["prefix_tokens"], 18499)
-        self.assertNotIn("base_prompt", budget_only)
-        warm.assert_awaited_once()                                  # warmed on the model change, not on a budget change
+        self.assertEqual(level_only["thinking_budget"], 256)
+        self.assertEqual(warm.await_count, 2)      # Qwen4 reads its level at the start of the prompt: that is a new prompt
         reloads = [c.kwargs.get("reload_prompts") for c in rebuild.call_args_list]
-        self.assertEqual(reloads, [True, False])  # model change reloads system/<model>.py, budget-only does not
+        self.assertEqual(reloads, [True, False])  # model change reloads system/<model>.py, a level change does not
+
+    def test_a_token_budget_change_does_not_prepare_the_prompt_again(self) -> None:
+        cfg = srv._config
+        self.assertIsNone(cfg.get_reasoning_effort())
+        warm = AsyncMock(return_value={"ready": True})
+        with patch.object(srv, "_rebuild_runtime_llms") as rebuild, \
+             patch.object(srv, "_prepare_base_prompt_after_switch", new=warm), \
+             patch.object(srv, "_start_owner_model_server", return_value={"healthy": True}), \
+             patch.object(srv, "_restart_owner_model_server"):
+            for budget in (512, 256):
+                asyncio.run(srv._apply_runtime_settings(cfg.get_slot_id(), budget, "standalone", 8085,
+                                                        confirmed_low_ram=True))
+        self.assertTrue(rebuild.called)
+        warm.assert_not_awaited()
 
     def test_prepare_base_prompt_reports_stopped_busy_timeout_and_success(self) -> None:
         run = lambda: asyncio.run(srv._prepare_base_prompt_after_switch())

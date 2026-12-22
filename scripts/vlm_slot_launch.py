@@ -2,22 +2,22 @@
 
 ``scripts/run_mlx_server_owned.py --slot <id> --slot-digest <digest>`` hands the
 launch to ``launch()`` below. One model slot in ``model_slots.json`` is the only
-source of truth: this module turns it into mlx-vlm's native settings (drafter,
-block size, APC, cache limit) and installs the project patches the slot asks for:
+source of truth: this module turns it into mlx-vlm's native settings (APC,
+cache limit) and installs the project patches the slot asks for:
 
 - the APC salt/self-check/disk policy and the Qwen tool-call template policy
   (Agent TH's own fail-closed versions, applied by the caller);
-- the DFlash thinking-budget bridge (upstream refuses ``thinking_budget`` with a drafter)
-  and the fail-closed drafter gate;
 - the Qwen3.5 single-row cache fix and the reasoning-free final tool-call parse;
 - memory features: vision tower offload, blocking unused libraries, MLX cache limit;
 - SSD Stream (``runtime.expert_streaming``): MoE experts read from SSD into a per-layer
-  LRU pool (``qwen4_expert_stream.py``), CPU path only;
+  LRU pool (``qwen4_expert_stream.py``), looked up on the GPU while decoding
+  (``expert_gpu_resolve``) and reused while reading a prompt (``expert_prefill_reuse``);
+- the processed system prompt kept on SSD between starts (``base_prefix_disk.py``);
+- reasoning levels limited to the ones the template knows (``reasoning_levels_patch.py``);
 - Qwen4 on mlx-vlm 0.8.4: checkpoint key mapping, external PLE tables read from SSD,
   the Thai output-head repair and the tool-schema order fix.
 
-Speculative decoding, its rollback, prefix caching and image requests all run on
-mlx-vlm's native path.
+Prefix caching and image requests run on mlx-vlm's native path.
 """
 from __future__ import annotations
 
@@ -36,39 +36,26 @@ PROJECT_DIR = SCRIPTS_DIR.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from model_slots import ModelSlot, ModelSlotError, preflight_draft, preflight_slot, resolve_slot
+from model_slots import ModelSlot, ModelSlotError, preflight_slot, resolve_slot
 
-_DRAFT_ENV_VARS = ("MLX_VLM_DRAFT_MODEL", "MLX_VLM_DRAFT_KIND", "MLX_VLM_DRAFT_BLOCK_SIZE", "APC_MEMORY_MAX_GB")
+# Never inherited from the caller: a drafter (Agent TH serves none) or another model's memory ceiling.
+_CLEARED_ENV_VARS = ("MLX_VLM_DRAFT_MODEL", "MLX_VLM_DRAFT_KIND", "MLX_VLM_DRAFT_BLOCK_SIZE", "APC_MEMORY_MAX_GB")
 _LAUNCHER_OPTIONS = {"--slot", "--slot-digest"}
-_SPECULATIVE_OPTIONS = {
-    "--draft-model", "--draft-kind", "--draft-block-size", "--kv-bits",
-    "--kv-group-size", "--quantized-kv-start", "--kv-quant-scheme",
-}
 
 
-class SpeculativeConfigError(ValueError):
+class SlotLaunchError(ValueError):
     """A configuration error that must be visible at launcher startup."""
 
 
 @dataclass(frozen=True)
-class SpeculativeConfig:
+class SlotConfig:
     """The resolved serving route for one slot."""
 
-    enabled: bool
-    engine: str
-    draft_model: str | None
-    draft_kind: str | None
-    draft_block_size: int | None
     apc_enabled: bool | None
     apc_exact_cache_entries: int | None
     cache_limit_bytes: int | None
     template_policy: str | None
-    prefill_floor_tps: float | None
-    source: str
-    rollback_mode: str = "native"
-    kv_bits: float | None = None
     apc_memory_max_gb: float | None = None
-    draft_min_block_size: int | None = None
     vision_offload: bool = False
     block_unused_libs: bool = False
     prefill_step_size: int | None = None
@@ -103,7 +90,7 @@ def _runtime_int(slot: ModelSlot, key: str, *, positive: bool) -> int | None:
     if value is None:
         return None
     if type(value) is not int or value < (1 if positive else 0):
-        raise SpeculativeConfigError(f"{slot.slot_id}.runtime.{key} is invalid")
+        raise SlotLaunchError(f"{slot.slot_id}.runtime.{key} is invalid")
     return value
 
 
@@ -114,96 +101,65 @@ def _apc_policy(slot: ModelSlot) -> tuple[bool | None, int | None]:
         return False, 0
     explicit = slot.runtime.get("apc_enabled")
     if explicit is not None and type(explicit) is not bool:
-        raise SpeculativeConfigError(f"{slot.slot_id}.runtime.apc_enabled must be boolean")
+        raise SlotLaunchError(f"{slot.slot_id}.runtime.apc_enabled must be boolean")
     if explicit is False:
         return False, 0
     entries = _runtime_int(slot, "apc_exact_cache_entries", positive=True)
     if mode == "native" and (explicit is not True or entries is None):
-        raise SpeculativeConfigError(f"{slot.slot_id} native APC requires apc_enabled and exact entries")
+        raise SlotLaunchError(f"{slot.slot_id} native APC requires apc_enabled and exact entries")
     return explicit, entries
 
 
-def slot_config(slot: ModelSlot) -> SpeculativeConfig:
+def slot_config(slot: ModelSlot) -> SlotConfig:
     """Resolve one selectable registry slot into native mlx-vlm settings."""
     if slot.server_engine != "mlx_vlm":
-        raise SpeculativeConfigError(
+        raise SlotLaunchError(
             f"{slot.slot_id} is served by engine {slot.server_engine!r}, not by this mlx-vlm launcher"
         )
     apc_enabled, apc_entries = _apc_policy(slot)
-    common = dict(
+    return SlotConfig(
         apc_enabled=apc_enabled,
         apc_exact_cache_entries=apc_entries,
         cache_limit_bytes=_runtime_int(slot, "cache_limit_bytes", positive=False),
         template_policy=slot.runtime.get("apc_template_policy"),
-        prefill_floor_tps=slot.runtime.get("prefill_floor_tps"),
         apc_memory_max_gb=slot.runtime.get("apc_memory_max_gb"),
         vision_offload=slot.runtime.get("vision_offload") is True,
         block_unused_libs=slot.runtime.get("block_unused_libs") is True,
         prefill_step_size=_runtime_int(slot, "prefill_step_size", positive=True),
-        source=f"slot:{slot.slot_id}",
-    )
-    if slot.draft is None:
-        return SpeculativeConfig(enabled=False, engine="off", draft_model=None, draft_kind=None,
-                                 draft_block_size=None, **common)
-    if slot.dflash_backend is None:
-        raise SpeculativeConfigError(f"{slot.slot_id}: only DFlash drafters are served natively")
-    try:
-        draft_snapshot = preflight_draft(slot)
-    except ModelSlotError as exc:
-        raise SpeculativeConfigError(str(exc)) from None
-    return SpeculativeConfig(
-        enabled=True,
-        engine=slot.draft.engine,
-        draft_model=str(draft_snapshot),
-        # mlx-vlm loads DFlash and DFlash2 drafters under its single "dflash" kind.
-        draft_kind="dflash",
-        draft_block_size=slot.draft.block_size,
-        draft_min_block_size=_runtime_int(slot, "draft_min_block_size", positive=True),
-        **common,
     )
 
 
-def resolve_launch(argv: Sequence[str]) -> tuple[SpeculativeConfig, ModelSlot | None, Path | None, list[str]]:
+def resolve_launch(argv: Sequence[str]) -> tuple[SlotConfig, ModelSlot, Path, list[str]]:
     """Validate the requested slot and return (config, slot, target snapshot, server argv)."""
     slot_id = _option_value(argv, "--slot")
     digest = _option_value(argv, "--slot-digest")
     model = _option_value(argv, "--model")
-    server_argv = _strip_options(_strip_options(argv, _LAUNCHER_OPTIONS), _SPECULATIVE_OPTIONS)
+    server_argv = _strip_options(argv, _LAUNCHER_OPTIONS)
     if slot_id is None:
-        if digest is not None:
-            raise SpeculativeConfigError("--slot-digest requires --slot")
-        off = SpeculativeConfig(enabled=False, engine="off", draft_model=None, draft_kind=None,
-                                draft_block_size=None, apc_enabled=None, apc_exact_cache_entries=None,
-                                cache_limit_bytes=None, template_policy=None, prefill_floor_tps=None,
-                                source="unregistered")
-        return off, None, None, server_argv
+        raise SlotLaunchError("--slot is required for a slot launch")
     try:
         slot = resolve_slot(slot_id=slot_id)
     except ModelSlotError as exc:
-        raise SpeculativeConfigError(str(exc)) from None
+        raise SlotLaunchError(str(exc)) from None
     if model and model.strip() != slot.model:
-        raise SpeculativeConfigError("conflicting slot_id and model target")
+        raise SlotLaunchError("conflicting slot_id and model target")
     if not slot.selectable:
-        raise SpeculativeConfigError(f"model slot is not selectable: {slot.slot_id}")
+        raise SlotLaunchError(f"model slot is not selectable: {slot.slot_id}")
     if digest is not None and digest != slot.digest:
-        raise SpeculativeConfigError("slot digest does not match registry")
+        raise SlotLaunchError("slot digest does not match registry")
     try:
         target_snapshot = preflight_slot(slot)
     except ModelSlotError as exc:
-        raise SpeculativeConfigError(str(exc)) from None
+        raise SlotLaunchError(str(exc)) from None
     if not model:
         server_argv += ["--model", slot.model]
     return slot_config(slot), slot, target_snapshot, server_argv
 
 
-def apply_environment(config: SpeculativeConfig) -> None:
-    """Make the slot the only source of drafter/APC settings for this process."""
-    for name in _DRAFT_ENV_VARS:
+def apply_environment(config: SlotConfig) -> None:
+    """Make the slot the only source of APC settings for this process."""
+    for name in _CLEARED_ENV_VARS:
         os.environ.pop(name, None)
-    if config.enabled:
-        os.environ["MLX_VLM_DRAFT_MODEL"] = str(config.draft_model)
-        os.environ["MLX_VLM_DRAFT_KIND"] = str(config.draft_kind)
-        os.environ["MLX_VLM_DRAFT_BLOCK_SIZE"] = str(config.draft_block_size)
     if config.apc_enabled is not None:
         os.environ["APC_ENABLED"] = "1" if config.apc_enabled else "0"
     if config.apc_exact_cache_entries is not None:
@@ -219,7 +175,7 @@ def apply_environment(config: SpeculativeConfig) -> None:
         import mlx.core as mx
 
         previous = mx.set_cache_limit(config.cache_limit_bytes)
-        print(f"endeavor_speculative: mlx_cache_limit bytes={config.cache_limit_bytes} "
+        print(f"endeavor_slot: mlx_cache_limit bytes={config.cache_limit_bytes} "
               f"previous_bytes={previous}", flush=True)
 
 
@@ -242,36 +198,10 @@ def block_unused_libs() -> list[str]:
 
 def _require(installed: bool, what: str) -> None:
     if not installed:
-        raise SpeculativeConfigError(f"{what} could not be installed")
+        raise SlotLaunchError(f"{what} could not be installed")
 
 
-def _install_drafter_gate(min_block_size: int | None = None) -> None:
-    """Fail closed when the slot's drafter does not load (upstream falls back to AR).
-
-    ``min_block_size`` becomes the drafter's first and smallest verify width;
-    upstream's adaptive depth then moves between it and the slot's ceiling.
-    """
-    from mlx_vlm.server.generation import ResponseGenerator
-
-    original = getattr(ResponseGenerator._initialize_model, "_endeavor_original",
-                       ResponseGenerator._initialize_model)
-
-    def initialize_model(self):
-        original(self)
-        drafter = getattr(self, "draft_model", None)
-        if os.environ.get("MLX_VLM_DRAFT_MODEL") and drafter is None:
-            raise RuntimeError("slot drafter failed to load; refusing silent native-AR fallback")
-        if drafter is not None and min_block_size is not None:
-            drafter.dflash_initial_block_size = min_block_size
-            drafter.dflash_min_block_size = min_block_size
-            print(f"endeavor_speculative: draft_min_block_size={min_block_size} applied", flush=True)
-
-    initialize_model._endeavor_drafter_gate = True
-    initialize_model._endeavor_original = original
-    ResponseGenerator._initialize_model = initialize_model
-
-
-def apply_patches(config: SpeculativeConfig, slot: ModelSlot, target_snapshot: Path) -> None:
+def apply_patches(config: SlotConfig, slot: ModelSlot, target_snapshot: Path) -> None:
     """Install what the slot asks for, after Agent TH's own APC patches (``apply_apc_patches``)."""
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))   # helpers import each other by bare name (qwen4_thai_head, ...)
@@ -284,15 +214,6 @@ def apply_patches(config: SpeculativeConfig, slot: ModelSlot, target_snapshot: P
         from scripts import qwen4_qsa_zero_copy_patch
 
         _require(qwen4_qsa_zero_copy_patch.apply(), "Qwen4 zero-copy sparse attention decode")
-    if config.enabled:
-        from scripts import speculative_thinking_budget
-
-        _require(speculative_thinking_budget.apply(), "DFlash thinking-budget bridge")
-        _install_drafter_gate(config.draft_min_block_size)
-        if "qwen4" in slot.target.repo_id.lower():
-            _require(install_qwen4_speculative_capture(), "Qwen4 speculative layer-capture fix")
-            if slot.draft is not None and slot.draft.engine == "mlx_vlm_dflash2":
-                _require(install_dflash2_causal_blocks(), "DFlash2 causal draft blocks")
     if config.vision_offload:
         from scripts import vision_offload_patch
 
@@ -308,6 +229,8 @@ def apply_patches(config: SpeculativeConfig, slot: ModelSlot, target_snapshot: P
             slot_profile=runtime.get("expert_slots_profile"),
             prefill_slots=runtime.get("expert_prefill_slots"),
             prefill_min_tokens=int(runtime.get("expert_prefill_min_tokens", 8192)),
+            gpu_resolve=runtime.get("expert_gpu_resolve") is True,
+            prefill_reuse=runtime.get("expert_prefill_reuse") is True,
             ple_external=bool(runtime.get("ple_external")),
             guard=FullLoadGuard().start(),
         )
@@ -321,6 +244,17 @@ def apply_patches(config: SpeculativeConfig, slot: ModelSlot, target_snapshot: P
             from scripts import ple_row_prefetch_patch
 
             _require(ple_row_prefetch_patch.apply(prefetch=ple_mode == "1"), "PLE row prefetch")
+    if runtime.get("reasoning_efforts"):
+        from scripts import reasoning_levels_patch
+
+        _require(reasoning_levels_patch.install(runtime["reasoning_efforts"]), "reasoning level check")
+    if config.apc_enabled and runtime.get("apc_base_prefix_disk") is True:
+        from scripts import base_prefix_disk
+
+        prefix = base_prefix_disk.BasePrefix(slot.target.repo_id, slot.target.revision)
+        # Only a shortcut: without it the server works the same and reads the system prompt again after each start.
+        print(f"endeavor_base_prefix: {'on' if base_prefix_disk.apply(prefix) else 'off (mlx-vlm has another shape)'} "
+              f"dir={prefix.root}", flush=True)
     if runtime.get("keep_tool_schema_order"):
         _require(install_keep_tool_schema_order(), "tool schema order kept as sent")
     if runtime.get("qwen4_unfold_norms") is True:
@@ -551,133 +485,6 @@ class FullLoadGuard:
         return self
 
 
-def install_dflash2_causal_blocks() -> bool:
-    """Accept a DFlash2 drafter whose config says ``is_causal: true`` (mlx-vlm 0.8.4's validator refuses it).
-
-    ``DFlashAttention`` reads ``config.is_causal`` and masks the draft block causally when it is true; only
-    ``DFlash2Config.validate`` rejects it ("causal draft blocks are not currently supported"). The exalandru/Inco
-    Qwen4 checkpoint declares ``is_causal: true`` while the Qwen3.8 27B one declares false, so the flag is kept as
-    the checkpoint states it and only that one check is skipped."""
-    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
-
-    if getattr(DFlash2Config.validate, "_endeavor_causal_ok", False):
-        return True
-    original = DFlash2Config.validate
-
-    def validate(self):
-        causal, self.is_causal = self.is_causal, False
-        try:
-            original(self)
-        finally:
-            self.is_causal = causal
-
-    validate._endeavor_causal_ok = True
-    DFlash2Config.validate = validate
-    print("endeavor_dflash2: causal draft blocks allowed", flush=True)
-    return True
-
-
-def install_qwen4_speculative_capture() -> bool:
-    """Make DFlash/DFlash2 work on Qwen4 (mlx-vlm 0.8.4 ships the Qwen4 speculative verifier for MTP only).
-
-    Two gaps, both closed here without touching site-packages:
-
-    1. The one-token last prompt step goes through ``_batch_invariant_decode``, which ignores ``capture_layer_ids`` and
-       returns the 4-stream pre-mixer state ([1, 1, 4 * hidden]); ``SpeculativePrefill.finish`` then fails to
-       concatenate it with the (T, hidden) chunks and the request returns 500. While a call asks for layer captures that
-       fast path is off for that call.
-    2. ``speculative_verify=True`` with ``capture_layer_ids`` goes to the Qwen3.5 exact verifier, which reads
-       ``layer.input_layernorm`` (Qwen4 layers have hyper-connections instead). It is replaced by Qwen4's own
-       batch-invariant forward plus a capture of the mixed hidden state after each requested layer, under the standard
-       cache transaction (``start_speculative_cache``: GDN layers keep their per-step states, the append-only caches
-       are trimmed on commit), so rejected draft tokens roll back exactly like the MTP path does."""
-    import mlx.core as mx
-    from mlx_vlm.models.base import LanguageModelOutput
-    from mlx_vlm.models.qwen4_exp import language as q4
-    from mlx_vlm.speculative.cache_state import start_speculative_cache
-
-    cls = q4.LanguageModel
-    if getattr(cls.__call__, "_endeavor_capture_fix", False):
-        return True
-    original_call = cls.__call__
-    original_supports = cls._supports_batch_invariant_decode
-    state = {"capture": False}
-
-    class CapturingVerifier(type(q4._QWEN4_BATCH_INVARIANT_FORWARD)):
-        def capture_model(self, model, inputs, cache, position_ids, capture_ids, sink):
-            hidden = model.embed_tokens(inputs)
-            hidden = mx.tile(hidden, (1, 1, model.args.hc_count))
-            fa_mask = q4._create_qwen3_5_attention_mask(hidden, cache[model.fa_idx])
-            ssm_mask = q4._create_qwen3_5_ssm_mask(hidden, cache[model.ssm_idx])
-            wanted = set(capture_ids)
-            for index, (layer, layer_cache) in enumerate(zip(model.layers, cache)):
-                hidden = self._layer(layer, hidden, inputs, ssm_mask if layer.is_linear else fa_mask,
-                                     layer_cache, position_ids)
-                mx.async_eval(hidden)
-                if index in wanted:
-                    sink.append(self._hyper_connection(model.hyper_connection_mixer, hidden))
-            return hidden
-
-    verifier = CapturingVerifier()
-
-    def verify_with_capture(self, inputs, cache, capture_ids):
-        batch, length = inputs.shape
-        mx.async_eval([entry.state for entry in cache])  # lazy prefix-cache writes first (as the MTP verifier does)
-        cache_offset = getattr(cache[self.model.fa_idx], "offset", 0)
-        if isinstance(cache_offset, mx.array) and cache_offset.ndim > 0:
-            offsets = cache_offset[:batch].astype(mx.int64)
-        else:
-            offsets = mx.full((batch,), int(cache_offset), dtype=mx.int64)
-        if self._rope_deltas is not None:
-            offsets = offsets + self._rope_deltas[:batch].reshape(-1).astype(mx.int64)
-        position_ids = offsets[:, None] + mx.arange(length, dtype=mx.int64)[None]
-        if self._position_ids is not None and self._position_ids.ndim == 3:
-            position_ids = mx.broadcast_to(position_ids[None], (3, batch, length))
-        transaction = start_speculative_cache(cache, length)
-        try:
-            sink: list = []
-            hidden = verifier.capture_model(self.model, inputs, cache, position_ids, capture_ids, sink)
-            logits = self.speculative_logits_from_hidden(hidden)  # mixes the 4 streams, then the (Thai-head) lm_head
-            return LanguageModelOutput(logits=logits, hidden_states=sink, gdn_states=transaction, shared_kv_states={})
-        except BaseException:
-            transaction.abort()
-            raise
-
-    def supports(self):
-        return (not state["capture"]) and original_supports(self)
-
-    def call(self, *args, **kwargs):
-        capture = kwargs.get("capture_layer_ids")
-        if not capture:
-            return original_call(self, *args, **kwargs)
-        if kwargs.get("speculative_verify"):
-            inputs = args[0] if args else kwargs["inputs"]
-            return verify_with_capture(self, inputs, kwargs["cache"], list(capture))
-        state["capture"] = True
-        try:
-            return original_call(self, *args, **kwargs)
-        finally:
-            state["capture"] = False
-
-    call._endeavor_capture_fix = True
-    cls._supports_batch_invariant_decode = supports
-    cls.__call__ = call
-    print("endeavor_qwen4_speculative: DFlash capture + verify installed", flush=True)
-    return True
-
-
-def _is_qwen4_checkpoint(snapshot: Path) -> bool:
-    """True when ``snapshot/config.json`` names a Qwen4 model (a drafter or any other checkpoint is left alone)."""
-    try:
-        cfg = json.loads((snapshot / "config.json").read_text())
-    except (OSError, ValueError):
-        return True  # unreadable: keep the old behaviour (the target path always has a config)
-    if str(cfg.get("model_type") or "").endswith("_mtp"):
-        return False  # an MTP head copies the target's text_config (model_type qwen4_moe_text) but is not the target
-    kinds = [cfg.get("model_type"), (cfg.get("text_config") or {}).get("model_type")]
-    return any(isinstance(k, str) and k.startswith("qwen4") for k in kinds)
-
-
 def _install_qwen4_load_patch(*, ple_external: bool, thai_head: bool) -> None:
     """Qwen4 on mlx-vlm without expert streaming (Low RAM: experts resident, PLE tables on SSD, Thai repair).
 
@@ -694,10 +501,6 @@ def _install_qwen4_load_patch(*, ple_external: bool, thai_head: bool) -> None:
     install_qwen4_key_mapping()
 
     def patched_load_model(model_path, lazy=False, **kwargs):
-        # mlx-vlm calls this for the speculative drafter too (DFlash2 checkpoint, model_type qwen3): only the Qwen4
-        # target gets the SSD-backed PLE view and the Thai head.
-        if not _is_qwen4_checkpoint(Path(model_path)):
-            return previous(model_path, lazy=lazy, **kwargs)
         if ple_external:
             model_path = external_ple_view(Path(model_path))
             print(f"endeavor_external_ple: loading weights from {model_path}", flush=True)
@@ -765,7 +568,7 @@ def qwen4_text_style_keys(weights: dict) -> dict:
             key = "model.language_model." + key[len("model."):]
         mapped[key] = value
     if len(mapped) != len(weights):
-        raise SpeculativeConfigError("Qwen4 key mapping collided two checkpoint tensors")
+        raise SlotLaunchError("Qwen4 key mapping collided two checkpoint tensors")
     return mapped
 
 
@@ -844,7 +647,7 @@ def install_qwen4_linear_patch_embed() -> bool:
         for key, value in weights.items():
             if "patch_embed.proj.weight" in key and getattr(value, "ndim", 0) == 2:
                 if value.shape[1] != channels * temporal * patch * patch:
-                    raise SpeculativeConfigError(
+                    raise SlotLaunchError(
                         f"vision patch_embed weight {tuple(value.shape)} does not match C*T*H*W="
                         f"{channels * temporal * patch * patch}"
                     )
@@ -864,7 +667,7 @@ def _install_thai_head(model) -> None:
     A, B, meta = th.load_artifact()
     vocab = int(language.lm_head.weight.shape[0])
     if B.shape[0] != vocab:
-        raise SpeculativeConfigError(f"thai_head artifact has {B.shape[0]} rows but lm_head has {vocab}: rebuild it")
+        raise SlotLaunchError(f"thai_head artifact has {B.shape[0]} rows but lm_head has {vocab}: rebuild it")
     language.lm_head = th.make_head(language.lm_head, A, B)
     print(f"endeavor_qwen4: thai_head {meta['version']} installed (rank 3, vocab {vocab})", flush=True)
 
@@ -896,7 +699,8 @@ def _start_expert_stats_printer(handle) -> None:
 def _install_expert_streaming_patch(slots: int, *, idle_slots: int | None = None, idle_s: float = 1800.0,
                                     ple_external: bool = False, guard: "FullLoadGuard | None" = None,
                                     async_decode: bool = True, slot_profile: list[int] | None = None,
-                                    prefill_slots: int | None = None, prefill_min_tokens: int = 8192) -> None:
+                                    prefill_slots: int | None = None, prefill_min_tokens: int = 8192,
+                                    gpu_resolve: bool = False, prefill_reuse: bool = False) -> None:
     """Wrap ``mlx_vlm.utils.load_model`` so MoE experts (and, with ``ple_external``, quantized PLE tables) stream
     from SSD instead of loading into RAM. ``guard`` (started by the caller) is released once streaming is in."""
     import mlx.core as mx
@@ -912,7 +716,8 @@ def _install_expert_streaming_patch(slots: int, *, idle_slots: int | None = None
         model = original(model_path, lazy=True, **kwargs)
         handle = qes.install_expert_streaming(model, Path(model_path), slots=slots, idle_slots=idle_slots, idle_s=idle_s,
                                            async_decode=async_decode, slot_profile=slot_profile,
-                                           prefill_slots=prefill_slots, prefill_min_tokens=prefill_min_tokens)
+                                           prefill_slots=prefill_slots, prefill_min_tokens=prefill_min_tokens,
+                                           gpu_resolve=gpu_resolve, prefill_reuse=prefill_reuse)
         if guard is not None:
             guard.check()        # still lazy here: anything big already means a bypassed path
             guard.installed.set()
@@ -950,7 +755,7 @@ def raise_open_file_limit(minimum: int = _MIN_OPEN_FILES) -> int:
         resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
         return want
     except Exception as exc:   # a lower limit is a degraded start, not a reason to refuse to serve
-        print(f"endeavor_speculative: could not raise the open-file limit ({type(exc).__name__})", file=sys.stderr, flush=True)
+        print(f"endeavor_slot: could not raise the open-file limit ({type(exc).__name__})", file=sys.stderr, flush=True)
         return -1
 
 
@@ -960,8 +765,6 @@ def launch(argv: list[str], *, apply_apc_patches, install_owner_model_gate) -> N
     ``apply_apc_patches(policy, target_snapshot, apc_enabled)`` and ``install_owner_model_gate(model)`` come from
     ``run_mlx_server_owned.py`` so the slot path and the plain path share Agent TH's fail-closed APC seams."""
     config, slot, target_snapshot, server_argv = resolve_launch(argv[1:])
-    if slot is None or target_snapshot is None:
-        raise SpeculativeConfigError("--slot is required for a slot launch")
     if config.prefill_step_size is not None:
         # The server CLI writes PREFILL_STEP_SIZE from this option (default 2048) AFTER our environment is set,
         # so an env-only setting would be silently overridden.
@@ -982,9 +785,7 @@ def launch(argv: list[str], *, apply_apc_patches, install_owner_model_gate) -> N
     apply_apc_patches(config.template_policy, target_snapshot, bool(config.apc_enabled))
     apply_patches(config, slot, target_snapshot)
     print(
-        f"endeavor_speculative: slot={slot.slot_id} engine={config.engine} enabled={str(config.enabled).lower()} "
-        f"target={owner_model} draft_kind={config.draft_kind} draft_block_size={config.draft_block_size} "
-        f"draft_min_block_size={config.draft_min_block_size} apc_enabled={config.apc_enabled} "
+        f"endeavor_slot: slot={slot.slot_id} target={owner_model} apc_enabled={config.apc_enabled} "
         f"apc_exact_cache_entries={config.apc_exact_cache_entries} apc_memory_max_gb={config.apc_memory_max_gb} "
         f"prefill_step_size={config.prefill_step_size} vision_offload={str(config.vision_offload).lower()} "
         f"block_unused_libs={str(config.block_unused_libs).lower()} "
