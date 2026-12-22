@@ -411,13 +411,31 @@ def delete(repo: str, really: bool) -> dict:
             shutil.rmtree(cache_root() / ".locks" / d.name, ignore_errors=True)
     except OSError as e:
         return {"ok": False, "error": f"ลบได้ไม่ครบ กดลบอีกครั้ง: {e}"[:300]}
-    for suffix in (".json", ".log", ".err", ".speed.json"):
+    for suffix in (".json", ".log", ".err", ".speed.json", ".http"):
         (STATE / f"{safe(repo)}{suffix}").unlink(missing_ok=True)
     return info
 
 
+def http_path(repo: str) -> Path:
+    return STATE / f"{safe(repo)}.http"  # present = this download goes over plain HTTP until it is complete
+
+
+def use_http(repo: str) -> None:
+    """Leave the Xet downloader for this repo. Xet holds data in RAM and starts a file again after a restart, so on a slow
+    line it writes nothing for minutes and every restart loses what had arrived. Plain HTTP writes as it receives and
+    resumes. Xet's unfinished parts are removed first: HTTP would append to them."""
+    if http_path(repo).exists():
+        return
+    for part in (model_slots._repo_cache_dir(cache_root(), repo) / "blobs").glob("*.incomplete"):
+        part.unlink(missing_ok=True)
+    http_path(repo).touch()
+
+
 def fetch(repo: str, revision: str) -> int:
     from huggingface_hub import snapshot_download
+    if os.environ.get("HF_HUB_DISABLE_XET"):
+        from huggingface_hub import constants
+        constants.DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 10 MB by default: too rare a write for a slow line and 8 files at once
     snapshot_download(repo, revision=revision)  # a commit pin: refs/main is never moved
     set_main_ref(repo, revision)  # the pinned files are complete now; see check() for why it may point elsewhere
     return 0
@@ -432,9 +450,10 @@ def supervised_fetch(repo: str, revision: str, tick=lambda: None) -> str | None:
         first = last = repo_bytes(repo, revision)
         moved = time.time()
         err = STATE / f"{safe(repo)}.err"
+        env = {**os.environ, **({"HF_HUB_DISABLE_XET": "1"} if http_path(repo).exists() else {})}
         with open(err, "wb") as out:  # same process group as this worker, so cancel() stops both
             child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_fetch", repo, revision],
-                                     stdin=subprocess.DEVNULL, stderr=out)
+                                     stdin=subprocess.DEVNULL, stderr=out, env=env)
         stalled = False
         while child.poll() is None:
             time.sleep(min(5, STALL_S / 4))
@@ -448,10 +467,13 @@ def supervised_fetch(repo: str, revision: str, tick=lambda: None) -> str | None:
                 child.wait()
         if child.returncode == 0:
             err.unlink(missing_ok=True)
+            http_path(repo).unlink(missing_ok=True)
             return None
         lines = err.read_text(errors="replace").strip().splitlines()
         error = f"no data for {STALL_S:.0f} s" if stalled else (lines[-1] if lines else f"exit {child.returncode}")
         idle = 0 if last > first else idle + 1
+        if stalled:
+            use_http(repo)
         print(time.strftime("[%F %T] ") + f"restart ({idle}/{MAX_IDLE_TRIES} without progress): {error[:200]}", flush=True)
         if idle < MAX_IDLE_TRIES:
             time.sleep(RETRY_WAIT_S * max(1, idle))

@@ -174,6 +174,18 @@ class Models(unittest.TestCase):
         self.assertEqual(cli_extras.model_status(m), "กำลังโหลด 41% · 8.4 / 20.4 GB · 35.5 MB/s · เหลือ ~6 นาที")
         self.assertEqual(cli_extras.eta_text(3900), "เหลือ ~1 ชม. 5 นาที")
 
+    def test_a_download_is_reported_done_only_when_its_worker_has_ended(self):
+        # complete files with a worker still closing: a delete would be refused right after "done"
+        steps = [{"state": "downloading", "download": {"state": "downloading"}},
+                 {"state": "installed", "download": {"state": "downloading"}},
+                 {"state": "installed", "download": {"state": "done"}}]
+        left = [{"ok": True, "models": [{**MODEL, **step}]} for step in steps]
+        with mock.patch.object(cli_extras, "_models_call", side_effect=lambda *a: left.pop(0)), \
+             mock.patch.object(cli_extras.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as out:
+            cli_extras._follow_download(MODEL)
+        self.assertEqual(left, [])
+        self.assertIn("ดาวน์โหลดแล้ว", plain(out.getvalue()))
+
     def test_the_script_is_there(self):
         self.assertTrue(cli_extras.MODELS_SCRIPT.is_file())
 

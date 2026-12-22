@@ -163,7 +163,9 @@ def _follow_download(model: dict) -> None:
                 data = _models_call("list")
                 now = next((m for m in data.get("models", []) if m["id"] == model["id"]), None)
                 if now is not None:
-                    if now["state"] not in ("queued", "downloading"):
+                    # the files are complete a few seconds before the worker ends; until then a delete is refused
+                    busy = ("queued", "downloading")
+                    if now["state"] not in busy and (now.get("download") or {}).get("state") not in busy:
                         break
                     sp.update_sub(model_status(now))
                 time.sleep(2)

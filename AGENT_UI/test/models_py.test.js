@@ -53,9 +53,10 @@ test('a download that goes silent is restarted, and one that never brings a byte
   const fake = path.join(tmp, 'fake.py')
   // stands in for the download child: try 1 brings some bytes then hangs, try 2 completes
   fs.writeFileSync(fake, `import os, sys, time
-d = os.environ["FAKE_DIR"]; n = len(os.listdir(d)); open(os.path.join(d, str(n)), "w").close()
-if os.environ["FAKE_MODE"] == "dead": time.sleep(60)
+d = os.environ["FAKE_DIR"]; n = len(os.listdir(d))
 b = os.path.join(os.environ["HUGGINGFACE_HUB_CACHE"], "models--o--n", "blobs"); os.makedirs(b, exist_ok=True)
+open(os.path.join(d, str(n)), "w").write(f"http={os.environ.get('HF_HUB_DISABLE_XET')} parts={sorted(os.listdir(b))}")
+if os.environ["FAKE_MODE"] == "dead": time.sleep(60)
 open(os.path.join(b, f"x{n}.incomplete"), "wb").write(b"1" * 100)
 if n == 0: time.sleep(60)
 `)
@@ -67,11 +68,17 @@ if n == 0: time.sleep(60)
       env: { ...process.env, FAKE_DIR: dir, FAKE_MODE: mode, HUGGINGFACE_HUB_CACHE: path.join(tmp, `hf-${mode}`),
         AGENT_TH_UI_STATE: path.join(tmp, 'state'), AGENT_TH_DL_STALL_S: '0.8', AGENT_TH_DL_RETRY_S: '0.05' },
       encoding: 'utf8', timeout: 40_000 })
-    return { out: r.stdout, err: r.stderr, tries: fs.readdirSync(dir).length }
+    return { out: r.stdout, err: r.stderr, tries: fs.readdirSync(dir).length,
+      seen: n => fs.readFileSync(path.join(dir, String(n)), 'utf8') }
   }
   const ok = run('hang-once')
   assert.match(ok.out, /RESULT None/, ok.err)
   assert.equal(ok.tries, 2)
+  // on a slow line the Xet downloader writes nothing for minutes and starts again after a restart: go on over plain HTTP,
+  // which resumes, and never let HTTP append to a part that Xet left
+  assert.equal(ok.seen(0), 'http=None parts=[]')
+  assert.equal(ok.seen(1), 'http=1 parts=[]')
+  assert.deepEqual(fs.readdirSync(path.join(tmp, 'state', 'downloads')).filter(f => f.endsWith('.http')), [], 'a finished download forgets it')
   const dead = run('dead')
   assert.match(dead.out, /RESULT no data for/, dead.err)
   assert.equal(dead.tries, 5)
