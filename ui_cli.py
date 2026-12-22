@@ -336,19 +336,19 @@ C_GREEN = "\033[38;5;82m"
 C_RED   = "\033[38;5;196m"
 
 # ── Context status bar ────────────────────────────────────────────────────────
-from config import CONTEXT_MAX_CHARS as _CONTEXT_MAX_CHARS
-_ctx_info: dict = {"chars": 0, "max_chars": _CONTEXT_MAX_CHARS}
+from config import CONTEXT_MAX_TOKENS as _CONTEXT_MAX_TOKENS
+_ctx_info: dict = {"tokens": 0, "max_tokens": _CONTEXT_MAX_TOKENS}
 
 
-def update_ctx_info(chars: int, max_chars: int) -> None:
-    _ctx_info["chars"] = chars
-    _ctx_info["max_chars"] = max_chars
+def update_ctx_info(tokens: int, max_tokens: int) -> None:
+    _ctx_info["tokens"] = tokens
+    _ctx_info["max_tokens"] = max_tokens
 
 
 def _render_ctx_bar() -> str:
-    chars = _ctx_info["chars"]
-    max_c = _ctx_info["max_chars"]
-    pct   = chars / max_c * 100 if max_c > 0 else 0
+    tokens = _ctx_info["tokens"]
+    max_t = _ctx_info["max_tokens"]
+    pct   = tokens / max_t * 100 if max_t > 0 else 0
 
     if pct >= 90:
         c_pct = C_RED
@@ -368,7 +368,7 @@ def _render_ctx_bar() -> str:
         f" {C_DIM}⎿{R}  "
         f"{c_pct}{pct:.0f}%{R}  "
         f"{C_DIM}{bar}{R}  "
-        f"{C_META}{_fmt(chars)} / {_fmt(max_c)} chars{R}"
+        f"{C_META}{_fmt(tokens)} / {_fmt(max_t)} tokens{R}"
     )
 
 

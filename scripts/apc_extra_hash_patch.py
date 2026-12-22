@@ -7,6 +7,7 @@ interactive tenant's exact-prefix entries.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any
 
 
@@ -16,6 +17,39 @@ _BACKGROUND_PREFIXES = ("endeavor-th-background", "endeavor-apc-bypass:")
 
 def is_background_tenant(value: Any) -> bool:
     return str(value or "").startswith(_BACKGROUND_PREFIXES)
+
+
+# mlx-vlm's server hands the generator a finished salt (``_apc_semantic_hash``) and then no longer passes the tenant, so a helper
+# request looked like the user's conversation and took one of its two snapshots. The salts of helper requests are remembered.
+_BACKGROUND_SALTS: OrderedDict[int, None] = OrderedDict()
+
+
+def _remember_background_salts() -> bool:
+    try:
+        from mlx_vlm import apc
+        original = apc.semantic_extra_hash
+    except (ImportError, AttributeError):
+        return False
+    if getattr(original, _MARKER, False):
+        return True
+
+    def semantic_extra_hash(*args, **kwargs):
+        salt = original(*args, **kwargs)
+        if is_background_tenant(kwargs.get("tenant")):
+            _BACKGROUND_SALTS[int(salt)] = None
+            while len(_BACKGROUND_SALTS) > 256:
+                _BACKGROUND_SALTS.popitem(last=False)
+        return salt
+
+    setattr(semantic_extra_hash, _MARKER, True)
+    apc.semantic_extra_hash = semantic_extra_hash
+    return True
+
+
+def _is_background_request(prompt_kwargs: Any) -> bool:
+    if not isinstance(prompt_kwargs, dict):
+        return False
+    return is_background_tenant(prompt_kwargs.get("_apc_tenant")) or prompt_kwargs.get("_apc_semantic_hash") in _BACKGROUND_SALTS
 
 
 def _apc_hash_kwargs(prompt_kwargs: dict | None) -> dict:
@@ -57,7 +91,7 @@ def _mask_background_meta(meta: list | None, prompt_kwargs_list: list | None) ->
     if meta is None:
         return None
     for index, kwargs in enumerate(prompt_kwargs_list or []):
-        if index < len(meta) and is_background_tenant((kwargs or {}).get("_apc_tenant")):
+        if index < len(meta) and _is_background_request(kwargs):
             meta[index] = None
     return meta
 
@@ -93,10 +127,10 @@ def apply() -> bool:
 
     def patched_pick(self, sequence, *args, **kwargs):
         try:
-            tenant = sequence[3].get("_apc_tenant") if sequence[3] else None
-        except (IndexError, AttributeError, TypeError):
-            tenant = None
-        if is_background_tenant(tenant):
+            prompt_kwargs = sequence[3]
+        except (IndexError, TypeError):
+            prompt_kwargs = None
+        if _is_background_request(prompt_kwargs):
             return None
         return original_pick(self, sequence, *args, **kwargs)
 
@@ -137,5 +171,7 @@ def apply() -> bool:
                 pass
         return False
 
+    if not _remember_background_salts():
+        print("endeavor_apc_patch: helper requests cannot be told apart by their salt on this mlx-vlm", flush=True)
     setattr(BatchGenerator, _MARKER, True)
     return True

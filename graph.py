@@ -21,19 +21,25 @@ import uuid
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, RemoveMessage, trim_messages
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, RemoveMessage
 from langchain_core.runnables import RunnableConfig
+import context_budget
+import user_settings
+from context_budget import ctx_stats
 from react import (
     build_react_agent,
-    ctx_stats,
     get_system_prompt,
+    make_ctx_note,
     prepare_turn_vision_messages,
     render_active_prompt,
+    render_turn_notes,
     suspend_vision_publication,
+    turn_notes,
+    with_turn_notes,
 )
 import tool_claim_guard
 from llm import build_llm
-from config import RECURSION_LIMIT, CONTEXT_MAX_CHARS
+from config import RECURSION_LIMIT
 from planner import plan as _plan
 from tools.create_plan import format_plan as _format_plan
 from tools._progress import phase as _phase, emit_plan as _emit_plan
@@ -193,7 +199,7 @@ def _enforce_tool_claims(out: dict, trimmed: list, seeded: list, new_msgs: list,
     log.warning("[tool-claim-guard] %s never ran but the answer claims it; resuming the agent once", rule["tool"])
     if last_ai is not None and content:
         _discard_streamed_answer(config)
-    resume = HumanMessage(content=tool_claim_guard.continue_message(rule))
+    resume = context_budget.continue_note(tool_claim_guard.continue_message(rule))
     resumed = [m for m in out["messages"] if m is not last_ai] + [resume]
     out = _REACT.invoke({"messages": resumed}, config={**config, "recursion_limit": RECURSION_LIMIT})
     new_msgs = [m for m in out["messages"][len(trimmed):]
@@ -201,6 +207,14 @@ def _enforce_tool_claims(out: dict, trimmed: list, seeded: list, new_msgs: list,
     final = _last_final_ai(new_msgs)
     still = tool_claim_guard.unbacked_claim([rule], [*seeded, *new_msgs], str(final.content or "") if final is not None else "")
     return out, new_msgs, still
+
+
+def _with_directive(msgs: list, idx: int, directive: str) -> list:
+    """The messages with a directive in front of message ``idx``, kept in its turn notes."""
+    notes = turn_notes(msgs[idx]) or {}
+    patched = list(msgs)
+    patched[idx] = with_turn_notes(msgs[idx], f"{directive}\n\n{notes.get('before') or ''}", notes.get("after") or "")
+    return patched
 
 
 def _force_plan_or_directive(msgs: list) -> tuple[list, list]:
@@ -216,7 +230,8 @@ def _force_plan_or_directive(msgs: list) -> tuple[list, list]:
     Returns (msgs_for_agent, seeded). `seeded` is the [AIMessage, ToolMessage] pair that
     MUST be persisted by the caller (react_node returns it) so the plan call appears in
     cross-turn history and the slice `out[len(trimmed):]` does not drop it.
-    `seeded` is [] for the simple/no-match cases (directive patch is ephemeral, not persisted).
+    `seeded` is [] for the simple/no-match cases. A directive goes into the message's turn notes (react.with_turn_notes): it
+    is persisted with the message, so the next turn's prompt starts with the same bytes.
     """
     if not msgs:
         return msgs, []
@@ -229,25 +244,18 @@ def _force_plan_or_directive(msgs: list) -> tuple[list, list]:
     # Awake-FIRED pin — checked before anything else: this turn's own content,
     # not a keyword match, proves nobody is watching the screen right now, so
     # the unsupervised-turn scope must apply regardless of what else the fired
-    # task text happens to contain. Ephemeral patch, not persisted (matches the
-    # search directive below) — the raw "[AWAKE:id] ..." text is what gets
-    # persisted to history for the next real turn to see.
+    # task text happens to contain.
     if content.startswith(_AWAKE_FIRED_PREFIX):
         from tools.computer_use import set_computer_turn_scope
         set_computer_turn_scope(action_max=_AWAKE_COMPUTER_ACTION_MAX, block_destructive=True)
-        patched = list(msgs)
-        patched[idx] = HumanMessage(content=_AWAKE_FIRED_SCOPE_DIRECTIVE + "\n\n" + content)
         log.info("[awake-fired-intercept] computer scoped to max=%d, destructive blocked", _AWAKE_COMPUTER_ACTION_MAX)
-        return patched, []
+        return _with_directive(msgs, idx, _AWAKE_FIRED_SCOPE_DIRECTIVE), []
 
     # Chart pin: a chart request is a tool call (plot), stated in the turn itself.  BEFORE the search verbs so
     # "ค้นหาราคา BTC แล้ววาดกราฟ" keeps the chart rung (the directive allows web_search first when live data is asked for).
-    # Ephemeral patch, not persisted.
     if "plot" in _BOUND_TOOL_NAMES and tool_claim_guard.chart_directive_applies(content):
-        patched = list(msgs)
-        patched[idx] = HumanMessage(content=tool_claim_guard.CHART_DIRECTIVE + "\n\n" + content)
         log.info("[chart-intercept] chart directive injected (chars=%d)", len(content))
-        return patched, []
+        return _with_directive(msgs, idx, tool_claim_guard.CHART_DIRECTIVE), []
 
     if content.startswith(("[CHART DIRECTIVE", "[SEARCH DIRECTIVE")) or not _SEARCH_VERB_RE.search(content):
         return msgs, []
@@ -269,11 +277,9 @@ def _force_plan_or_directive(msgs: list) -> tuple[list, list]:
         _emit_plan(plan_text)  # fire before _REACT.invoke so plan appears before web tools in UI
         return list(msgs) + [ai, tm], [ai, tm]
 
-    # simple research query → soft directive nudge (ephemeral patch, not persisted)
-    patched = list(msgs)
-    patched[idx] = HumanMessage(content=_SEARCH_DIRECTIVE + "\n\n" + content)
+    # simple research query → soft directive nudge
     log.info("[search-intercept] soft directive injected (simple, chars=%d)", len(content))
-    return patched, []
+    return _with_directive(msgs, idx, _SEARCH_DIRECTIVE), []
 
 
 class V2State(TypedDict):
@@ -298,8 +304,8 @@ def invalidate_llm_cache() -> None:
     _PRIMARY_RECOVERY_THINKING = None
 
 # Compaction policy forked from Agent MAX VLM.
-_COMPACT_TRIGGER = 0.50   # compact เมื่อ context เต็ม ≥ 50%
-_COMPACT_RESET   = 0.45   # cooldown หายหลัง context ลงต่ำกว่า 45%
+# The trigger is the user's percentage of context_budget.max_tokens() (user_settings.compact_percent, chosen in the UI).
+_COMPACT_RESET_GAP = 0.05  # cooldown หายเมื่อ context ลงต่ำกว่าจุดเริ่มย่อ 5%
 _COMPACT_MIN_MSGS = 4     # ต้องมีอย่างน้อย 4 messages ถึงจะ compact
 _COMPACT_STRIP_MAX_CHARS = 5000  # stripped H+A pairs ≤ this → skip LLM summarization
 # A turn boundary is a usable cut only if it summarizes at least this share of
@@ -335,8 +341,19 @@ def _drop_leading_tool_messages(msgs: list) -> list:
     return msgs[i:] if i else msgs
 
 
-def _find_turn_cut(msgs: list) -> int:
-    """Return index to cut msgs[:index] for summarization, ~50% of total chars.
+def _compact_keep_share(current_tokens: int, trigger: float) -> float:
+    """Share of the conversation a compaction keeps, so that the request ends halfway between the static part and the trigger.
+
+    At the trigger that is half. A long turn overshoots it (compaction runs between turns); keeping half then would leave
+    little room before the next compaction, and each one makes the server read the kept part again.
+    """
+    static = context_budget.static_tokens()
+    room = trigger * context_budget.max_tokens() - static
+    return min(0.5, max(0.1, room / 2 / max(1, current_tokens - static)))
+
+
+def _find_turn_cut(msgs: list, keep_share: float = 0.5) -> int:
+    """Return index to cut msgs[:index] for summarization, keeping ~``keep_share`` of total chars.
 
     Primary: cut just before a HumanMessage (turn boundary).
     Fallback: cut at message boundary if no turn cut is possible (e.g. single huge turn).
@@ -346,7 +363,7 @@ def _find_turn_cut(msgs: list) -> int:
         return 0
 
     total = sum(len(str(m.content)) for m in msgs)
-    target = total // 2
+    target = int(total * (1 - keep_share))
 
     # Collect (index, cumulative_chars_before) for each valid turn-boundary cut
     # that summarizes a real share of the history.
@@ -363,7 +380,7 @@ def _find_turn_cut(msgs: list) -> int:
         if best_idx > 0:
             return best_idx
 
-    # Fallback: cut at message boundary closest to 50% (single huge turn).
+    # Fallback: cut at message boundary closest to the target (single huge turn).
     # Must not split a tool call/result pair: a cut landing on a ToolMessage
     # makes kept[0] an orphan ToolMessage that the chat template rejects.
     # Advance past ToolMessages to a clean boundary; if none exists before the
@@ -818,7 +835,7 @@ def summarize_history(app, config: dict) -> dict:
 def force_compact(app, config: dict) -> dict:
     """Manual compaction — same logic as auto compact in react_node but bypasses pct gate.
 
-    Returns {"cut": N, "before": chars_before, "after": chars_after}
+    Returns {"cut": N, "before": tokens_before, "after": tokens_after}
     or {"error": reason} if compaction was not possible.
     """
     state = app.get_state(config)
@@ -831,7 +848,7 @@ def force_compact(app, config: dict) -> dict:
     if cut_idx <= 0:
         return {"error": "ไม่พบ turn boundary ที่เหมาะสมสำหรับตัด"}
 
-    chars_before = sum(len(str(m.content)) for m in msgs)
+    before = context_budget.note_state(render_turn_notes(msgs))
 
     # Order-correct rebuild (remove ALL + re-add [summary] + kept) shared with
     # react_node's auto-compact so the two paths can't drift.
@@ -840,12 +857,12 @@ def force_compact(app, config: dict) -> dict:
 
     state_after  = app.get_state(config)
     msgs_after   = list(state_after.values.get("messages", []))
-    chars_after  = sum(len(str(m.content)) for m in msgs_after)
+    after        = context_budget.note_state(render_turn_notes(msgs_after))
 
     ctx_stats["cooldown"] = True
     ctx_stats["compact_msg"] = cut_idx
 
-    return {"cut": cut_idx, "before": chars_before, "after": chars_after}
+    return {"cut": cut_idx, "before": before, "after": after}
 
 
 _PINNED_DOC_BATCH_MAX = 4
@@ -1037,36 +1054,34 @@ def _focus_folder_for_config(config: RunnableConfig | None) -> str | None:
     return resolved if os.path.isdir(resolved) else ""
 
 
-def _inject_focus_folder_prompt(
-    messages: list, config: RunnableConfig | None = None,
-) -> list:
-    """Prefix the latest human turn ephemerally with the Active Workspace.
+def _add_turn_notes(messages: list, config: RunnableConfig | None = None) -> list:
+    """Attach the Active Workspace and the date/context note to this turn's request (react.with_turn_notes).
 
-    The returned list is only the model invocation window; the original user
-    message in graph state is never replaced or persisted.
+    They stay with that message, so a later turn sees the workspace that was active then; the newest message always states
+    the current one, and the edit grant itself is enforced by the tools, not by this text.
     """
-    folder = _focus_folder_for_config(config)
-    if folder is None:
-        return messages
     idx = next((i for i in range(len(messages) - 1, -1, -1)
                 if isinstance(messages[i], HumanMessage)), None)
     if idx is None:
         return messages
-    original = messages[idx]
-    directive = (
-        _FOCUS_FOLDER_DIRECTIVE.format(folder=folder)
-        if folder else _ACTIVE_WORKSPACE_NOT_SET_DIRECTIVE
-    )
-    content = original.content
-    if isinstance(content, str):
-        updated_content = directive + "\n\n" + content
-    elif isinstance(content, list):
-        updated_content = [{"type": "text", "text": directive}] + list(content)
-    else:
-        updated_content = directive + "\n\n" + str(content or "")
+    folder = _focus_folder_for_config(config)
+    before = "" if folder is None else (
+        _FOCUS_FOLDER_DIRECTIVE.format(folder=folder) if folder else _ACTIVE_WORKSPACE_NOT_SET_DIRECTIVE) + "\n\n"
     patched = list(messages)
-    patched[idx] = original.model_copy(update={"content": updated_content})
+    patched[idx] = with_turn_notes(messages[idx], before, make_ctx_note())
     return patched
+
+
+# Notes of turns that ended before they could be saved (stopped or failed): the request stays in the history, so it gets the
+# same notes back at the next turn. By message id, newest last.
+_UNSAVED_NOTES: dict[str, HumanMessage] = {}
+
+
+def _restore_notes(messages: list) -> tuple[list, list]:
+    """(messages with the notes of a stopped turn put back, the restored messages to save)."""
+    restored = {m.id: _UNSAVED_NOTES[m.id] for m in messages
+                if isinstance(m, HumanMessage) and m.id in _UNSAVED_NOTES and not turn_notes(m)}
+    return [restored.get(m.id, m) if isinstance(m, HumanMessage) else m for m in messages], list(restored.values())
 
 
 def react_node(state: V2State, config: RunnableConfig) -> dict:
@@ -1076,19 +1091,17 @@ def react_node(state: V2State, config: RunnableConfig) -> dict:
         # Cache utility turns share this node with real traffic. They need the
         # normal model prompt, but must not enter or clear the module-local
         # read_image/computer lifecycle (or publish a user's transient pixels).
-        trimmed = trim_messages(
-            state["messages"],
-            max_tokens=CONTEXT_MAX_CHARS,
-            token_counter=lambda msgs: sum(len(str(m.content)) for m in msgs),
-            strategy="last",
-            allow_partial=False,
-            include_system=True,
-        )
+        # "hi" gets no turn notes: the cache snapshot ends 64 tokens before the
+        # end of the prompt, so a short tail keeps it reusable by the next turn.
+        trimmed = _drop_leading_tool_messages(state["messages"])
         with suspend_vision_publication():
             out = _REACT.invoke(
                 {"messages": trimmed},
                 config={**config, "recursion_limit": RECURSION_LIMIT},
             )
+        read = (getattr(out["messages"][-1], "usage_metadata", None) or {}).get("input_tokens")
+        if read and len(trimmed) == 1:   # only "hi": everything else in that request is system prompt + tool schemas
+            context_budget.set_static_tokens(read - context_budget.count_message(trimmed[0]))
         return {"messages": out["messages"][len(trimmed):]}
 
     from tools._call_guard import reset as _reset_call_guard
@@ -1102,7 +1115,8 @@ def react_node(state: V2State, config: RunnableConfig) -> dict:
         reset_read_guards()
         reset_computer_guards()
         _reset_call_guard()
-        return _react_node_impl(state, config)
+        with context_budget.track():
+            return _react_node_impl(state, config)
     finally:
         try:
             end_image_turn()
@@ -1113,67 +1127,47 @@ def react_node(state: V2State, config: RunnableConfig) -> dict:
 def _react_node_impl(state: V2State, config: RunnableConfig) -> dict:
     """main agent — เห็น full cross-turn history, ตัดสินใจเองว่าจะเรียก tool ไหน
 
-    Context management: trim messages เกิน CONTEXT_MAX_CHARS ก่อนส่งให้ agent
-    (MemorySaver state ไม่ถูกตัด — เฉพาะ window ที่ invoke เท่านั้น)
+    Context management: ย่อที่ต้น turn ตาม % ที่ผู้ใช้เลือก; ถ้าเกิน context_budget.max_tokens() ข้อความเก่าสุดจะหลุดจาก
+    window ใน react.dynamic_prompt (state ไม่ถูกตัด)
 
     Retry logic: ถ้า agent ทำ tool ครบแต่ไม่ synthesize (final='') →
     inject synthesis prompt แล้ว call LLM 1 ครั้ง (ไม่ใช่ full react loop ใหม่)
     """
-    trimmed = trim_messages(
-        state["messages"],
-        max_tokens=CONTEXT_MAX_CHARS,
-        token_counter=lambda msgs: sum(len(str(m.content)) for m in msgs),
-        strategy="last",
-        allow_partial=False,
-        include_system=True,
-    )
-    trimmed = _drop_leading_tool_messages(trimmed)
-    was_trimmed = len(trimmed) < len(state["messages"])
-    if was_trimmed:
-        log.info(f"[react_node] context trimmed: {len(state['messages'])} → {len(trimmed)} messages")
+    state_msgs, extra_updates = _restore_notes(state["messages"])
+    trimmed = _drop_leading_tool_messages(state_msgs)
 
-    current_chars = sum(len(str(m.content)) for m in trimmed)
-    sp_chars = sum(len(str(m.content)) for m in trimmed if isinstance(m, SystemMessage))
-    _effective_max = max(CONTEXT_MAX_CHARS - sp_chars, 1)
-    pct = (current_chars - sp_chars) / _effective_max
-    ctx_stats["chars"] = current_chars
-    ctx_stats["max_chars"] = CONTEXT_MAX_CHARS
+    view = render_turn_notes(trimmed)
+    hidden = context_budget.window_start(view)   # > 0: the oldest messages already left the window (ceiling reached)
+    current_tokens = context_budget.note_state(view)
+    trigger = context_budget.compact_trigger(user_settings.compact_percent())
+    pct = current_tokens / context_budget.max_tokens()
     ctx_stats["compact_msg"] = None
 
-    # Cooldown reset: context ลดต่ำกว่า _COMPACT_RESET → อนุญาต compact ครั้งถัดไป.
-    # Also reset when trim actually dropped messages — the sliding window is
-    # already re-prefilling every turn, so leaving compact locked out is worse.
-    if ctx_stats["cooldown"] and (pct < _COMPACT_RESET or was_trimmed):
+    # Cooldown reset: usage fell clearly below the trigger → allow the next compaction. Also when the window has slid:
+    # staying locked out would keep the hidden messages in the state for good.
+    if ctx_stats["cooldown"] and (pct < trigger - _COMPACT_RESET_GAP or hidden):
         ctx_stats["cooldown"] = False
 
-    # Context compaction: ≥ _COMPACT_TRIGGER + ไม่อยู่ใน cooldown + มี messages พอ
-    extra_updates: list = []
-    if pct >= _COMPACT_TRIGGER and not ctx_stats["cooldown"] and len(state["messages"]) >= _COMPACT_MIN_MSGS:
-        state_msgs = state["messages"]
-        cut_idx = _find_turn_cut(state_msgs)
+    if pct >= trigger and not ctx_stats["cooldown"] and len(state_msgs) >= _COMPACT_MIN_MSGS:
+        # Cut what the model still sees: a cut among the hidden messages would free nothing.
+        first = len(state_msgs) - len(trimmed) + hidden
+        cut_idx = _find_turn_cut(state_msgs[first:], keep_share=_compact_keep_share(current_tokens, trigger))
+        cut_idx = first + cut_idx if cut_idx > 0 else 0
         if cut_idx > 0:
-            ctx_stats["compact_before"] = current_chars
+            ctx_stats["compact_before"] = current_tokens
             _phase("⚙️ กำลังบีบอัด context…")
-            log.info(f"[compact] {pct*100:.0f}% — summarizing {cut_idx} messages")
+            log.info(f"[compact] {pct*100:.0f}% (trigger {trigger*100:.0f}%) — summarizing {cut_idx} messages")
 
             # Order-correct rebuild (shared with force_compact): remove ALL +
             # re-add [summary] + kept(new ids). Appending the summary onto the
             # untouched kept tail would persist it AFTER the newer kept
             # messages and scramble the next turn's history.
             extra_updates, compacted = _build_compaction(state_msgs, cut_idx)
-            trimmed = trim_messages(
-                compacted,
-                max_tokens=CONTEXT_MAX_CHARS,
-                token_counter=lambda msgs: sum(len(str(m.content)) for m in msgs),
-                strategy="last",
-                allow_partial=False,
-                include_system=True,
-            )
-            trimmed = _drop_leading_tool_messages(trimmed)
-            ctx_stats["chars"] = sum(len(str(m.content)) for m in trimmed)
+            trimmed = _drop_leading_tool_messages(compacted)
+            after = context_budget.note_state(render_turn_notes(trimmed))
             ctx_stats["cooldown"] = True
             ctx_stats["compact_msg"] = cut_idx
-            log.info(f"[compact] after: {ctx_stats['chars']:,} chars ({ctx_stats['chars']/CONTEXT_MAX_CHARS*100:.0f}%)")
+            log.info(f"[compact] after: {after:,} tokens ({after/context_budget.max_tokens()*100:.0f}%)")
 
     # Default every human-supervised turn to refusing a destructive-looking
     # computer click/drag/hotkey UNLESS this turn's OWN request explicitly
@@ -1194,11 +1188,9 @@ def _react_node_impl(state: V2State, config: RunnableConfig) -> dict:
             from tools.computer_use import set_computer_turn_scope
             set_computer_turn_scope(block_destructive=True)
 
-    # Active Workspace is an ephemeral model-context/authorization hint. It is injected
-    # only into this invocation window; the original user message and graph
-    # history remain unchanged, so changing/clearing Active Workspace revokes the old
-    # temporary grant on the next turn.
-    trimmed = _inject_focus_folder_prompt(trimmed, config)
+    # Active Workspace, the date and the context fill go into this turn's own message and stay there, so the prompt of the
+    # next turn starts with the bytes of this one (the server's prompt cache needs that). ``content`` stays what the user typed.
+    trimmed = _add_turn_notes(trimmed, config)
 
     # Persistent Pin is a hard current-turn evidence phase: validate in the
     # backend, read every file here before ReAct, then discard raw tool evidence
@@ -1214,15 +1206,19 @@ def _react_node_impl(state: V2State, config: RunnableConfig) -> dict:
     trimmed, seeded = _force_plan_or_directive(trimmed)
     pinned_ids = {id(m) for m in pinned_seeded}
     persisted_window = [m for m in trimmed if id(m) not in pinned_ids]
+    request = next((m for m in reversed(trimmed) if isinstance(m, HumanMessage)), None)
+    noted = [request] if request is not None and request.id and turn_notes(request) else []
+    for m in noted:
+        _UNSAVED_NOTES[m.id] = m
+        while len(_UNSAVED_NOTES) > 32:
+            _UNSAVED_NOTES.pop(next(iter(_UNSAVED_NOTES)))
 
     out = _REACT.invoke(
         {"messages": trimmed},
         config={**config, "recursion_limit": RECURSION_LIMIT},
     )
     new_msgs = out["messages"][len(trimmed):]  # excludes seeded Pin/plan evidence already in invoke window
-
-    # Update persisted context accounting without transient raw Pin evidence.
-    ctx_stats["chars"] = sum(len(str(m.content)) for m in list(persisted_window) + list(new_msgs))
+    context_budget.note_usage(getattr(new_msgs[-1], "usage_metadata", None) if new_msgs else None)
 
     # Code-driven follow-up: a request that needs a tool (plot / a look at a web image) whose answer claims the result while
     # that tool never ran is withdrawn and resumed once; a second skip is noted honestly at the end of the turn.
@@ -1253,11 +1249,11 @@ def _react_node_impl(state: V2State, config: RunnableConfig) -> dict:
 
     # Final persisted accounting excludes transient Pin tool evidence but includes
     # any synthesis retry and deterministic Pin limitation note.
-    ctx_stats["chars"] = sum(len(str(m.content)) for m in list(persisted_window) + list(new_msgs))
+    context_budget.note_state(render_turn_notes(list(persisted_window) + list(new_msgs)))
 
-    # Order: removes+summary (old) → seeded plan call (this turn) → agent output (this turn).
-    # pinned_seeded is intentionally current-turn-only and is not persisted.
-    return {"messages": extra_updates + seeded + new_msgs}
+    # Order: removes+summary (old) → this turn's request with its notes (same id: replaced in place) → seeded plan call →
+    # agent output. pinned_seeded is intentionally current-turn-only and is not persisted.
+    return {"messages": extra_updates + noted + seeded + new_msgs}
 
 
 def _last_final_ai(messages: list):
@@ -1326,7 +1322,7 @@ def _recover_empty_final(out: dict, new_msgs: list, seeded: list, state: dict, c
     log.warning("[react_node] final empty — isolated synthesis retry")
     retry_msgs = prepare_turn_vision_messages(
         [SystemMessage(content=get_system_prompt())]
-        + prior
+        + render_turn_notes(prior)
         + [HumanMessage(content=_SYNTH_RETRY_PROMPT.format(query=current_query))]
     )
     resp = _get_synth_llm().invoke(retry_msgs)

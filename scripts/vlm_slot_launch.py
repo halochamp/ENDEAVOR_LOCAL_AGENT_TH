@@ -210,6 +210,9 @@ def apply_environment(config: SpeculativeConfig) -> None:
         os.environ["APC_EXACT_CACHE_ENTRIES"] = str(config.apc_exact_cache_entries)
     if config.apc_memory_max_gb is not None:
         os.environ["APC_MEMORY_MAX_GB"] = str(config.apc_memory_max_gb)
+    # scripts/ram_limit.py already keeps 4 GiB of the Mac free: mlx-vlm's own reserve on top would refuse a long
+    # conversation its snapshot for nothing.
+    os.environ["APC_MEMORY_RESERVE_GB"] = "0.5"
     if config.prefill_step_size is not None:
         os.environ["PREFILL_STEP_SIZE"] = str(config.prefill_step_size)  # read by mlx_vlm at generator init
     if config.cache_limit_bytes is not None:
@@ -272,11 +275,15 @@ def apply_patches(config: SpeculativeConfig, slot: ModelSlot, target_snapshot: P
     """Install what the slot asks for, after Agent TH's own APC patches (``apply_apc_patches``)."""
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))   # helpers import each other by bare name (qwen4_thai_head, ...)
-    from scripts import qwen35_single_row_cache_patch, tool_call_reasoning_patch
+    from scripts import qwen35_single_row_cache_patch, ram_limit, tool_call_reasoning_patch
 
     _require(qwen35_single_row_cache_patch.apply(), "Qwen3.5 single-row zero-copy BatchKVCache patch")
     # Final tool-call parse reads the answer only, like the streamed one.
     _require(tool_call_reasoning_patch.apply(), "reasoning-free final tool-call parse")
+    if "qwen4" in slot.target.repo_id.lower():
+        from scripts import qwen4_qsa_zero_copy_patch
+
+        _require(qwen4_qsa_zero_copy_patch.apply(), "Qwen4 zero-copy sparse attention decode")
     if config.enabled:
         from scripts import speculative_thinking_budget
 
@@ -296,7 +303,7 @@ def apply_patches(config: SpeculativeConfig, slot: ModelSlot, target_snapshot: P
         _install_expert_streaming_patch(
             int(runtime.get("expert_slots", 64)),
             idle_slots=runtime.get("expert_idle_slots"),
-            idle_s=float(runtime.get("expert_idle_s", 3600)),
+            idle_s=float(runtime.get("expert_idle_s", 1800)),
             async_decode=runtime.get("expert_async_eval") is not False,
             slot_profile=runtime.get("expert_slots_profile"),
             prefill_slots=runtime.get("expert_prefill_slots"),
@@ -323,6 +330,7 @@ def apply_patches(config: SpeculativeConfig, slot: ModelSlot, target_snapshot: P
             ple_external=bool(runtime.get("ple_external")) and not runtime.get("expert_streaming"),
             thai_head=bool(runtime.get("thai_head")),
         )
+    ram_limit.apply()   # last: it wraps the prompt cache's admission check as the patches above left it
 
 
 def _pad_external_ple_rows(ple_storage) -> None:
@@ -885,7 +893,7 @@ def _start_expert_stats_printer(handle) -> None:
     threading.Thread(target=loop, name="expert-stream-stats", daemon=True).start()
 
 
-def _install_expert_streaming_patch(slots: int, *, idle_slots: int | None = None, idle_s: float = 3600.0,
+def _install_expert_streaming_patch(slots: int, *, idle_slots: int | None = None, idle_s: float = 1800.0,
                                     ple_external: bool = False, guard: "FullLoadGuard | None" = None,
                                     async_decode: bool = True, slot_profile: list[int] | None = None,
                                     prefill_slots: int | None = None, prefill_min_tokens: int = 8192) -> None:
@@ -893,7 +901,7 @@ def _install_expert_streaming_patch(slots: int, *, idle_slots: int | None = None
     from SSD instead of loading into RAM. ``guard`` (started by the caller) is released once streaming is in."""
     import mlx.core as mx
     import mlx_vlm.utils as vlm_utils
-    from scripts import qwen4_expert_stream as qes
+    from scripts import qwen4_expert_stream as qes, ram_limit
 
     original = getattr(vlm_utils.load_model, "_endeavor_expert_stream_original", vlm_utils.load_model)
 
@@ -909,6 +917,7 @@ def _install_expert_streaming_patch(slots: int, *, idle_slots: int | None = None
             guard.check()        # still lazy here: anything big already means a bypassed path
             guard.installed.set()
         _start_expert_stats_printer(handle)
+        ram_limit.watch_engine(handle.state)
         if not lazy:
             mx.eval(model.parameters())
         print(

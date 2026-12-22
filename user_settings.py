@@ -9,6 +9,7 @@ Keys:
 internet tools (web_search, browse_url, browser_use, recall_web) are bound to the model.
 ``ocr_engine`` = "apple" | "openthai".  The OCR engine every OCR caller uses (read_image, read_pdf, read_file,
 pdf_to_text, computer_use, ...); tools/_ocr.py reads it on each call.  Unset or unknown = "apple".
+``compact_percent`` = one of COMPACT_PERCENTS.  How full the context may get before old turns are summarized; default 50.
 
 Why a setting and not a probe: the runtime used to ping 1.1.1.1:53 once at start (1 s, one try)
 and decide for the whole session.  One network blip at that instant removed ``web_search`` for
@@ -31,6 +32,7 @@ _SCHEMA_VERSION = 1
 _LOCK = threading.Lock()
 INTERNET_VALUES = ("online", "offline")
 OCR_ENGINES = ("apple", "openthai")
+COMPACT_PERCENTS = (30, 40, 50, 60, 70, 80)
 
 
 def settings_path() -> str:
@@ -95,3 +97,15 @@ def set_ocr_engine(engine: str) -> None:
     if engine not in OCR_ENGINES:
         raise ValueError(f"ocr engine must be one of {OCR_ENGINES}")
     _write({"ocr_engine": engine})
+
+
+def compact_percent() -> int:
+    value = _read().get("compact_percent")
+    return value if type(value) is int and value in COMPACT_PERCENTS else 50
+
+
+def set_compact_percent(percent: int) -> None:
+    """Persist the choice atomically, keeping any other saved keys.  ValueError for another value, OSError on failure."""
+    if type(percent) is not int or percent not in COMPACT_PERCENTS:
+        raise ValueError(f"compact percent must be one of {COMPACT_PERCENTS}")
+    _write({"compact_percent": percent})

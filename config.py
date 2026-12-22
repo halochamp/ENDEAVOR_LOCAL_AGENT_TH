@@ -555,10 +555,12 @@ _REPETITION_PENALTY_ENV = os.getenv("V2_REPETITION_PENALTY") is not None
 # 4-step research ≈ 1 + 12 + 1 ≈ 14, ใส่ headroom เป็น 50 (advisor Q5)
 RECURSION_LIMIT = int(os.getenv("V2_RECURSION_LIMIT", "60"))
 
-# Context window management — trim messages ก่อนส่งให้ agent
-# 35B-A3B context = 262K tokens ≈ ~1M chars; เก็บ 200K chars (~50K tokens) เผื่อ tool results
-# ปรับได้: export V2_CONTEXT_MAX_CHARS=300000 ถ้าต้องการ session ยาวขึ้น
-CONTEXT_MAX_CHARS = int(os.getenv("V2_CONTEXT_MAX_CHARS", "200000"))
+# Context window: real tokens (system prompt + tool schemas + conversation) counted by context_budget.py. A model or Mac with
+# too little RAM for that conversation gets a lower ceiling; past the ceiling the oldest messages leave the window.
+# ปรับได้: export V2_CONTEXT_MAX_TOKENS=64000
+CONTEXT_MAX_TOKENS = int(os.getenv("V2_CONTEXT_MAX_TOKENS", "128000"))
+# One pasted message larger than this is refused by the desktop server before it reaches the model.
+MESSAGE_MAX_CHARS = int(os.getenv("V2_MESSAGE_MAX_CHARS", "200000"))
 
 # ── Web cache + summarization ─────────────────────────────────────────────
 # Process-level in-memory cache for web tool outputs (web_search / browse_url /

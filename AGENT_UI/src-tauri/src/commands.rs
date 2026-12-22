@@ -308,6 +308,22 @@ pub fn set_compact(app: AppHandle, state: State<'_, WindowMode>, compact: bool) 
 
 /// /exit from the page → confirm natively, then quit. Quitting stops this app's agent server only; the model server is
 /// independent owner state and stays until Stop in Settings or agent_stop.command.
+/// Moves the window with the mouse button held on the top bar (ui/bridge.js); WKWebView ignores Electron's
+/// `-webkit-app-region`, and the page covers the native title bar.
+#[tauri::command]
+pub fn start_window_drag(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.start_dragging();
+    }
+}
+
+/// Double click on the top bar, as on any Mac title bar.
+#[tauri::command]
+pub fn toggle_window_zoom(app: AppHandle) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    let _ = if w.is_maximized().unwrap_or(false) { w.unmaximize() } else { w.maximize() };
+}
+
 #[tauri::command]
 pub async fn request_exit(app: AppHandle) {
     let app2 = app.clone();
@@ -347,7 +363,7 @@ pub async fn models_list(check: bool) -> Result<Value, ()> {
 
 #[tauri::command]
 pub async fn model_action(action: String, model: String) -> Result<Value, ()> {
-    if !["download", "cancel"].contains(&action.as_str()) {
+    if !["download", "cancel", "delete_info", "delete"].contains(&action.as_str()) {
         return Ok(json!({"ok": false, "error": format!("unknown action {action}")}));
     }
     Ok(blocking(move || crate::models::run(&[&action, &model])).await)

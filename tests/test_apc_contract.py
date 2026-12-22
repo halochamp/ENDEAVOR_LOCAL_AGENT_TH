@@ -49,6 +49,20 @@ class APCContractTests(unittest.TestCase):
         self.assertIs(result[0], main_meta)
         self.assertIsNone(result[1])
 
+    def test_a_helper_request_is_recognised_by_its_finished_salt(self) -> None:
+        """mlx-vlm's server passes only the hash on, not the tenant."""
+        from scripts import apc_extra_hash_patch as p
+        apc = types.ModuleType("mlx_vlm.apc")
+        apc.semantic_extra_hash = lambda *args, tenant=None: hash(tenant)
+        package = types.ModuleType("mlx_vlm")
+        package.apc = apc
+        with patch.dict(sys.modules, {"mlx_vlm": package, "mlx_vlm.apc": apc}), patch.object(p, "_BACKGROUND_SALTS", p.OrderedDict()):
+            self.assertTrue(p._remember_background_salts())
+            main = apc.semantic_extra_hash(tenant="endeavor-th-main")
+            helper = apc.semantic_extra_hash(tenant="endeavor-th-background")
+            self.assertFalse(p._is_background_request({"_apc_semantic_hash": main}))
+            self.assertTrue(p._is_background_request({"_apc_semantic_hash": helper}))
+
     def test_hash_sanitization_preserves_media_semantics_and_masks_only_redundant_shape(self) -> None:
         class Array:
             def __init__(self, values):

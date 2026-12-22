@@ -11,7 +11,9 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
-from langchain_openai import ChatOpenAI
+import httpx
+from langchain_core.outputs import ChatGenerationChunk
+from langchain_openai import ChatOpenAI as _ChatOpenAI
 
 from config import (
     API_KEY, TEMPERATURE, MAX_TOKENS, REPETITION_PENALTY,
@@ -24,6 +26,25 @@ _DEFAULT_EXTRA_BODY = {
     "enable_thinking": True,
     "repetition_penalty": REPETITION_PENALTY,  # top-level body field in mlx_vlm
 }
+
+
+# A long prompt that misses the prompt cache is silent while it is read (a slow model reads ~200 tokens/s: 100k tokens take 8
+# minutes). The client's default of 10 minutes would give up and send the same request again.
+_TIMEOUT = httpx.Timeout(1800.0, connect=10.0)
+
+
+class ThinkingChunk(ChatGenerationChunk):
+    """A streamed piece of the model's thinking: empty for LangChain, but the speed and context meters count it."""
+
+
+class ChatOpenAI(_ChatOpenAI):
+    def _convert_chunk_to_generation_chunk(self, chunk, default_chunk_class, base_generation_info):
+        """langchain-openai drops the server's thinking text. Only mark the chunk: the text must not reach the history."""
+        result = super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
+        delta = ((chunk.get("choices") or [{}])[0] or {}).get("delta") or {}
+        if type(result) is ChatGenerationChunk and (delta.get("reasoning") or delta.get("reasoning_content")):
+            return ThinkingChunk(message=result.message, generation_info=result.generation_info)
+        return result
 
 
 def _has_image_blocks(messages: list) -> bool:
@@ -242,6 +263,8 @@ def build_llm(
         temperature=TEMPERATURE,
         max_tokens=MAX_TOKENS,
         streaming=True,   # enable token-by-token streaming สำหรับ LangGraph "messages" mode
+        stream_usage=True,  # the server's own token counts at the end of the stream (context_budget.note_usage)
+        timeout=_TIMEOUT,
     )
     override_extra_body = overrides.pop("extra_body", {})
     params.update(overrides)

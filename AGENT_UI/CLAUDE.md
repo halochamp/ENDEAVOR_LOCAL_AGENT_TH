@@ -44,4 +44,12 @@ cd src-tauri && cargo test        # route allowlist, voice-id check, backoff, UR
 - Never call `window.confirm` / `alert`: the dialog plugin replaces them with async functions (a Promise is always truthy, so
   `if (confirm(...))` answers yes without asking). Use `askConfirm()` in `renderer.js`, which asks through the shell.
 - Edit and delete are decided by the agent backend (`/edit-access/authorize`, `/edit-access/delete`); the shell never unlinks.
+- Window drag: `ui/bridge.js` calls `start_window_drag` / `toggle_window_zoom` for `#header` and `#loading`. Do not use
+  `-webkit-app-region` (WKWebView ignores it) or give the page window permissions. `test/window_drag.test.js`.
+- `.settings-body > * { flex-shrink: 0; }` keeps the Model and Settings pages scrollable; without it the cards are squeezed
+  into the window height and the lower ones cannot be reached.
+- Deleting a model goes `delete_info` (what and how big) → confirm dialog → `delete`; a model in use is refused by
+  `tools/models.py`, not only by the page. A stalled download is restarted there too. `test/models_py.test.js` (set `MLX_PYTHON`).
+- The context bar and tok/s come from the `system_telemetry` frame every second (`renderCtxBar`); a frame without token fields
+  leaves the bar as it is. `test/context_telemetry.test.js`.
 - Model page RAM figures (`tools/models.py` `RAM_GB`) are measured peaks, never guesses; an unmeasured model says so.

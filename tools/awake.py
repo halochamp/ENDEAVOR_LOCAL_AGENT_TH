@@ -6,8 +6,8 @@
 
 This tool ONLY writes/reads the shared registry via `awake_engine.Registry` — it
 never schedules anything itself. The host-level `AwakeEngine` (awake_engine.py)
-owns the tick loop and fires synthetic turns. Awake registers a trigger and
-returns immediately; the real work happens in a FUTURE turn the engine starts.
+owns the tick loop and fires synthetic turns. awake registers a trigger and returns
+immediately; the real work happens in a FUTURE turn the engine starts.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from langchain_core.tools import tool
 from awake_engine import Registry
 
 # ── test/host seam ──────────────────────────────────────────────────────────
-# None = use awake_engine.registry_path() (production workspace/watchers.json).
+# None = use awake_engine.registry_path() (production workspace/_awake/watchers.json).
 # Tests set this to a tempdir path so registration/list/stop never touch the
 # real workspace file.
 _REGISTRY_PATH: Path | None = None
@@ -29,6 +29,7 @@ _REGISTRY_PATH: Path | None = None
 _MAX_WATCHERS = 5
 _MIN_EVERY_MINUTES = 5          # hard floor — engine also never checks faster than this implies
 _COST_CONFIRM_MINUTES = 15      # docstring-only threshold; model must ask the user below this
+_MAX_RUNS_CAP = 48              # a continuing job (every + max_runs) runs at most this many times; e.g. 16 x 30 min = 8 h
 _KIND_TH = {
     "file": "เฝ้าไฟล์",
     "every": "ทำซ้ำตามเวลา",
@@ -126,6 +127,11 @@ def _format_registration(record: dict) -> str:
             lines.append(f"เวลา: {', '.join(record['times'])} (ทุกวัน)")
         else:
             lines.append(f"interval: ทุก {record['interval_minutes']} นาที")
+            if record.get("max_runs"):
+                lines.append(
+                    f"งานต่อเนื่อง: ทำต่อได้สูงสุด {record['max_runs']} รอบ แล้วหยุดอัตโนมัติ; "
+                    f"เมื่องานเสร็จให้ turn ที่ถูกปลุกเรียก awake(action=\"stop\", awake_id=\"{record['id']}\")"
+                )
     if record["kind"] == "once":
         lines.append(f"เวลา: {_format_run_at(record.get('state', {}).get('run_at', ''))} (ครั้งเดียว)")
     lines.append(f"task: {record['task']}")
@@ -147,6 +153,7 @@ def _register(
     interval_minutes: int,
     times: list[str] | None = None,
     state: dict | None = None,
+    max_runs: int = 0,
 ) -> str:
     reg = _registry()
     outcome: dict = {}
@@ -178,6 +185,9 @@ def _register(
             "consecutive_errors": 0,
             "paused": False,
         }
+        if max_runs:
+            record["max_runs"] = max_runs
+            record["runs"] = 0
         watchers.append(record)
         outcome["record"] = record
 
@@ -205,6 +215,8 @@ def _do_list() -> str:
         status = "paused" if w.get("paused") else "active"
         if w.get("kind") == "every":
             detail = f"เวลา {', '.join(w['times'])} (ทุกวัน)" if w.get("times") else f"ทุก {w.get('interval_minutes', 60)} นาที"
+            if w.get("max_runs"):
+                detail += f" · งานต่อเนื่อง รอบ {int(w.get('runs') or 0)}/{w['max_runs']}"
         elif w.get("kind") == "once":
             detail = f"ครั้งเดียว {_format_run_at(w.get('state', {}).get('run_at', ''))}"
         elif w.get("kind") == "file":
@@ -255,49 +267,15 @@ def awake(
     times: str = "",
     run_at: str = "",
     delay_minutes: int = 0,
+    max_runs: int = 0,
 ) -> str:
-    """Register/list/stop a STANDING trigger that fires a NEW agent turn later. Calling awake() just registers the trigger and ends THIS turn
-    immediately; the real work happens automatically in a future turn when the trigger condition is met.
-    การลงทะเบียนจบ turn ทันที — งานจริงจะเกิดใน turn ใหม่อัตโนมัติเมื่อ trigger เข้าเงื่อนไข.
+    """Register future triggers; registration ends this turn and each fire starts a NEW agent turn.
 
-    action="watch_file" — target=<path> (required), task=<สิ่งที่ต้องทำเมื่อไฟล์เปลี่ยน> (required).
-      Fires when the file's mtime changes (created/edited/deleted). target does NOT need to exist yet —
-      watching for a file that will be CREATED later is legitimate; the first observation is just the
-      baseline (no fire), a later create/edit/delete triggers.
-    action="every" — recurring, two mutually exclusive modes:
-      • interval_minutes=<int, min 5>, task — fires every N minutes, first fire after one full interval.
-      • times="HH:MM"|"HH:MM,HH:MM"|"HH:MM,HH:MM,HH:MM" (24h, max 3), task — fires daily at each clock
-        time instead of on an interval; interval_minutes is ignored when times is given. A time already
-        passed today when you register does NOT fire immediately — it waits for its next occurrence
-        (tomorrow). If the engine/host was offline across a target time (Mac asleep, app closed), that
-        occurrence is SKIPPED, not fired late — the next tick simply waits for the next day's time.
-        ❌ ตั้ง times="05:00" ตอน 14:00 → คาดว่า fire ทันที (ผิด — รอถึงพรุ่งนี้ 05:00)
-        ✅ ตั้ง times="23:00,05:00" → บอก user ว่าจะ fire ทุกวันเวลานั้น ครั้งแรกคือรอบถัดไปที่ถึงเวลา
-    action="once" — run task exactly once, then atomically unregister before dispatch so it cannot fire twice.
-      Give exactly ONE schedule form:
-      • run_at="YYYY-MM-DD HH:MM" — local Mac time, future only (also accepts T instead of the space).
-      • delay_minutes=<int, min 1> — relative delay from registration time.
-      If the host is asleep/offline at the target, it catches up once on the next tick after restart; unlike
-      recurring times=, a missed one-shot is not skipped. One-shot cost is exactly one full LLM turn total.
-        ❌ awake(action="once", task="เตือนประชุม")  — no schedule
-        ✅ awake(action="once", run_at="2026-08-07 15:30", task="เตือนประชุม")
-        ✅ awake(action="once", delay_minutes=20, task="ตรวจสถานะงานแล้วรายงาน")
-    action="watch_screen" — task=<สิ่งที่ต้องทำเมื่อจอเปลี่ยน> (required). OCR-diff on the whole screen;
-      only ONE active screen watcher allowed at a time (screencapture+OCR every check is not free). This
-      fork's fired turn may use the separate computer tool for a small, guarded action when the task
-      explicitly requires it; graph.py enforces the stricter background action cap and destructive guard.
-      Write task as the GOAL (e.g. "แจ้งเตือนเมื่อ...") rather than a click-by-click script; the fired
-      turn's own trigger message states this scope explicitly.
-    action="list" — no args. Shows active/paused watcher ids, kind, target/interval/times, task. Check this
-      BEFORE stop so you have a real id, and before registering a new one (max 5 total, paused count too).
-    action="stop" — awake_id=<id from list> or awake_id="all". Unregisters.
+    Actions: watch_file(target,task) fires on later create/edit/delete; first observation is baseline. every(task) uses interval_minutes>=5 OR times="HH:MM[,..]" (max3/day; missed recurring clock times are skipped). once(task) uses exactly run_at future local time OR delay_minutes>=1; missed one-shot catches up once after restart. watch_screen(task): one watcher max; fired turn ≤5 simple actions, no delete/remove, goal not click script. list shows watchers (max5 incl paused); stop uses awake_id or "all".
 
-    COST — every fire is a full LLM turn, not free. interval_minutes below 5 is refused outright;
-    below 15 you must confirm the cost with the user BEFORE calling awake(), not after. times= has no such
-    floor (daily clock times are inherently low-frequency — 3 fires/day max), no cost confirmation needed.
-      ❌ awake(action="every", interval_minutes=1, task="สรุปข่าวให้หน่อย")  — registered without asking, 1-min interval = 60 turns/hour
-      ✅ ask user "ทุก 1 ชั่วโมงพอไหม (ทุก 1 นาทีจะเปลืองมาก)" → user ตกลง → awake(action="every", interval_minutes=60, task="สรุปข่าวให้หน่อย")
-      (interval_minutes=15 or more needs no extra confirmation beyond what the user already asked for)
+    Job with an end (write a report, finish a migration) that continues across fires: every(task, interval_minutes=30, max_runs=16): each fire resumes the same job in this conversation, at most max_runs times (cap 48, interval only, not times=); the fired turn calls stop with its own awake_id when the job is done, and the watcher stops itself after max_runs. Repeat with no end (daily news, monitoring): every WITHOUT max_runs (❌ max_runs=48 for "every hour forever").
+
+    Cost: every fire is a full LLM turn. interval<5 refused; 5-14 requires user cost confirmation BEFORE registration; >=15 or daily times= needs none.
     """
     try:
         action = action.strip().lower()
@@ -308,6 +286,9 @@ def awake(
             return _do_list()
         if action == "stop":
             return _do_stop(awake_id)
+
+        if max_runs and action != "every":
+            return _error("max_runs ใช้กับ action=every เท่านั้น")
 
         if action == "once":
             if not task.strip():
@@ -327,17 +308,23 @@ def awake(
         if action == "every":
             if not task.strip():
                 return _error("every ต้องระบุ task=<งานที่ต้องทำซ้ำ>")
+            if run_at.strip() or delay_minutes:
+                return _error("every ไม่รับ run_at/delay_minutes (ใช้กับ once เท่านั้น) — เวลาประจำวันใช้ times=\"HH:MM\" เช่น times=\"04:00\"")
             parsed_times, times_error = _parse_times(times)
             if times_error:
                 return _error(times_error)
+            if max_runs < 0 or max_runs > _MAX_RUNS_CAP:
+                return _error(f"max_runs ต้องอยู่ระหว่าง 1-{_MAX_RUNS_CAP} (0 = ทำซ้ำไม่จำกัดแบบเดิม)")
             if parsed_times:
+                if max_runs:
+                    return _error("max_runs ใช้กับ interval_minutes เท่านั้น (ไม่รับ times=)")
                 return _register("every", "", task.strip(), interval_minutes, times=parsed_times)
             if interval_minutes < _MIN_EVERY_MINUTES:
                 return _error(
                     f"every ต้องมี interval_minutes >= {_MIN_EVERY_MINUTES} นาที "
                     f"(แต่ละครั้งที่ fire คือ LLM turn เต็ม 1 ครั้ง ไม่ฟรี) หรือระบุ times=\"HH:MM\" แทน"
                 )
-            return _register("every", "", task.strip(), interval_minutes)
+            return _register("every", "", task.strip(), interval_minutes, max_runs=max_runs)
 
         # watch_screen
         if not task.strip():

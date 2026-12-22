@@ -123,6 +123,33 @@ def _hook_loader(model_cls, key: str, root: Path) -> None:
     generation.load_model_resources = load_model_resources
 
 
+def _wrap_encode_image(cls, key: str, root: Path) -> None:
+    """``generate/dispatch.py`` calls ``encode_image`` directly when a vision cache is on, past ``get_input_embeddings``.
+
+    Inside ``get_input_embeddings`` the tower is already resident and is dropped there, so this wrapper does nothing."""
+    original = getattr(cls, "encode_image", None)
+    if not callable(original) or getattr(original, _PATCH_FLAG, False):
+        return
+
+    def encode_image(self, *args, **kwargs):
+        import mlx.core as mx
+
+        state = _state_for(self, key, root)
+        with state.lock:
+            if state.resident:
+                return original(self, *args, **kwargs)
+            try:
+                state.restore()
+                features = original(self, *args, **kwargs)
+                mx.eval(features)
+                return features
+            finally:
+                state.drop()
+
+    setattr(encode_image, _PATCH_FLAG, True)
+    cls.encode_image = encode_image
+
+
 def install(*, key: str, root: Path | None = None, model_cls=None, hook_loader: bool | None = None) -> bool:
     """Wrap ``get_input_embeddings`` of the Qwen3.5 model class (``model_cls`` is for tests)."""
     if hook_loader is None:
@@ -158,6 +185,7 @@ def install(*, key: str, root: Path | None = None, model_cls=None, hook_loader: 
 
     setattr(get_input_embeddings, _PATCH_FLAG, True)
     model_cls.get_input_embeddings = get_input_embeddings
+    _wrap_encode_image(model_cls, safe_key, spill_root)
     if hook_loader:
         _hook_loader(model_cls, safe_key, spill_root)
     print("endeavor_vision_offload: installed", flush=True)

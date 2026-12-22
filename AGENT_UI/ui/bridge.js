@@ -48,6 +48,27 @@
     modelAction: function (action, modelId) { return invoke('model_action', { action: String(action), model: String(modelId || '') }) },
   }
 
+  // Top bar (and the loading screen): hold to move the window, double click to zoom it. Controls on it stay clickable.
+  // Like Tauri's own drag script, the zoom waits for the second mouse-up so that a moved mouse cancels it.
+  var zoomAt = null
+  function onTopBar(e) {
+    var t = e.target
+    return e.button === 0 && !!(t && t.closest) && !!t.closest('#header, #loading') &&
+      !t.closest('button, a, input, select, textarea, label, [role="button"], .skill-badge')
+  }
+  document.addEventListener('mousedown', function (e) {
+    zoomAt = null
+    if (!onTopBar(e)) return
+    e.preventDefault() // no text selection while the window moves
+    if (e.detail === 1) invoke('start_window_drag')
+    else if (e.detail === 2) zoomAt = [e.clientX, e.clientY]
+  })
+  document.addEventListener('mouseup', function (e) {
+    var at = zoomAt
+    zoomAt = null
+    if (at && onTopBar(e) && e.clientX === at[0] && e.clientY === at[1]) invoke('toggle_window_zoom')
+  })
+
   // Web links in answers (target=_blank, sources lists) open in the browser, never inside the app window.
   document.addEventListener('click', function (e) {
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null

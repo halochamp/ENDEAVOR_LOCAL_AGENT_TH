@@ -321,7 +321,9 @@ function handleEvent(ev) {
       addPlanBlock(ev.steps || [])
       break
     case 'ctx_update':
-      renderCtxBar(ev.chars, ev.max_chars)
+      renderCtxBar(ev.tokens, ev.max_tokens, ev.system_tokens, ev.tool_tokens)
+      renderCompactPercent(ev.compact_percent)
+      if (ev.error) addSystem('⚠ ตั้งจุด compact: ' + ev.error)
       break
     case 'token':
       clearWaitingSummary()
@@ -330,6 +332,9 @@ function handleEvent(ev) {
       break
     case 'discard_stream':
       discardStreaming()
+      break
+    case 'awake_command':
+      addMessage('user', ev.content || '', 'Awake')
       break
     case 'response':
       clearWaitingSummary()
@@ -392,7 +397,7 @@ function handleEvent(ev) {
         addSystem('⚠ compact: ' + ev.error)
       } else {
         const fmt = v => v >= 1000 ? (v / 1000).toFixed(1) + 'k' : String(v)
-        addSystem(`บีบอัด context: ${fmt(ev.before)} → ${fmt(ev.after)} chars (ตัด ${ev.cut} messages)`)
+        addSystem(`บีบอัด context: ${fmt(ev.before)} → ${fmt(ev.after)} token (ตัด ${ev.cut} messages)`)
       }
       break
     case 'memory_ok':
@@ -810,6 +815,10 @@ function updateSkillBadge(skill) {
 function applySystemTelemetry(ev) {
   const text = document.getElementById('telemetry-text')
   if (text) text.textContent = systemTelemetryText(ev)
+  if (Number.isFinite(ev.ctx_tokens) && Number.isFinite(ev.ctx_max_tokens) && ev.ctx_max_tokens > 0) {
+    renderCtxBar(ev.ctx_tokens, ev.ctx_max_tokens, ev.ctx_system_tokens, ev.ctx_tool_tokens)
+  }
+  renderCompactPercent(ev.ctx_compact_percent)
 }
 
 function setPhase(_label, active) {
@@ -983,9 +992,9 @@ function agentLabel() {
   return currentHandoffLabel || (currentSkill ? 'Agent|' + currentSkill : 'Agent')
 }
 
-function addMessage(role, content) {
+function addMessage(role, content, userLabel = 'You') {
   const box = document.getElementById('messages')
-  const labels = { user: 'You', agent: agentLabel(), error: '⚠ Error' }
+  const labels = { user: userLabel, agent: agentLabel(), error: '⚠ Error' }
   const wrap = document.createElement('div')
   wrap.className = `msg ${role}`
   const body = role === 'agent' ? renderMarkdown(content) : esc(content)
@@ -1802,19 +1811,37 @@ function setLoadingLog(msg) {
 
 // ── Workspace ──────────────────────────────────────────────────────────────────
 
-function renderCtxBar(chars, maxChars) {
-  if (!maxChars) return
-  const pct = Math.min(100, chars / maxChars * 100)
-  const filled = Math.round(pct / 100 * 18)
-  const graph = '▓'.repeat(filled) + '░'.repeat(18 - filled)
-  const fmt = v => v >= 1000 ? (v / 1000).toFixed(1) + 'k' : String(v)
+// tokens = everything the model carries: system prompt + tool docstrings + conversation (agent: context_budget.py).
+// Colours: red = system prompt, orange = tool docstrings, yellow = conversation (messages, tool results, images).
+let ctxStatic = [0, 0]   // [system, tools]; kept when a frame carries only the total
+
+function renderCtxBar(tokens, maxTokens, system, tools) {
+  if (!maxTokens) return
+  if (Number.isFinite(system) && Number.isFinite(tools)) ctxStatic = [system, tools]
+  const pct = Math.min(100, tokens / maxTokens * 100)
+  const fmt = v => v >= 1000 ? (v / 1000).toFixed(1).replace('.0', '') + 'k' : String(v)
 
   const pctEl = document.getElementById('ctx-pct')
-  document.getElementById('ctx-graph').textContent = graph
-  document.getElementById('ctx-chars').textContent = `${fmt(chars)} / ${fmt(maxChars)} chars`
+  const parts = [...ctxStatic, Math.max(0, tokens - ctxStatic[0] - ctxStatic[1])]
+  const graph = document.getElementById('ctx-graph')
+  parts.forEach((n, i) => { graph.children[i].style.width = `${Math.round(n / maxTokens * 1000) / 10}%` })
+  graph.title = `แดง: system prompt ${fmt(parts[0])} · ส้ม: tool docstring ${fmt(parts[1])} · เหลือง: บทสนทนา ${fmt(parts[2])} token`
+  document.getElementById('ctx-tokens').textContent = `${fmt(tokens)} / ${fmt(maxTokens)} token`
 
   pctEl.textContent = `${Math.round(pct)}%`
   pctEl.className = pct >= 90 ? 'danger' : pct >= 70 ? 'warn' : ''
+}
+
+// The agent owns the saved value. Not while the list is open: a telemetry frame each second would move the choice.
+function renderCompactPercent(percent) {
+  const select = document.getElementById('ctx-compact-percent')
+  if (Number.isFinite(percent) && select && document.activeElement !== select) select.value = String(percent)
+}
+
+function setCompactPercent(select) {
+  const percent = Number(select.value)
+  select.blur()
+  if (!wsSend({ type: 'set_compact_percent', percent })) addSystem('⚠ ตั้งจุด compact ไม่สำเร็จ — ยังไม่ได้เชื่อมต่อกับ agent')
 }
 
 function _setPdfBusy(busy) {
@@ -2660,6 +2687,8 @@ function autoResize(el) {
 // ── Init ───────────────────────────────────────────────────────────────────────
 
 document.addEventListener('DOMContentLoaded', () => {
+  const compactPercent = document.getElementById('ctx-compact-percent')
+  if (compactPercent) compactPercent.addEventListener('change', () => setCompactPercent(compactPercent))
   applyTheme(document.documentElement.getAttribute('data-theme') || 'light')
 
   const inp = document.getElementById('input')

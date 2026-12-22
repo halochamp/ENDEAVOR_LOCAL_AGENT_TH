@@ -12,6 +12,7 @@ from fastapi import HTTPException
 import agent_server as srv
 import endeavor_agent
 import graph
+import react
 from langchain_core.messages import HumanMessage
 from tools import edit_access
 from tools._safety import plan_write
@@ -166,35 +167,26 @@ class EditAccessStateTests(unittest.TestCase):
 
 
 class FocusPromptTests(unittest.TestCase):
+    """The Active Workspace is stated with the request it applies to; the request itself stays what the user typed."""
+
+    def noted(self, text: str, config) -> tuple[HumanMessage, str]:
+        message = graph._add_turn_notes([HumanMessage(content=text, id="h")], config)[0]
+        self.assertEqual(message.content, text)
+        return message, react.render_turn_notes([message])[0].content
+
     def test_unset_active_workspace_is_explicit_without_edit_grant(self) -> None:
-        original = HumanMessage(content="Which workspace is active?")
-        messages = [original]
-        injected = graph._inject_focus_folder_prompt(
-            messages,
-            {"configurable": {"focus_folder": ""}},
-        )
-        self.assertIsNot(injected, messages)
-        self.assertEqual(original.content, "Which workspace is active?")
-        self.assertIn("Active Workspace: Not set", injected[0].content)
-        self.assertNotIn("temporary edit access", injected[0].content)
+        _, seen = self.noted("Which workspace is active?", {"configurable": {"focus_folder": ""}})
+        self.assertIn("Active Workspace: Not set", seen)
+        self.assertNotIn("temporary edit access", seen)
 
     def test_active_workspace_lookup_failure_does_not_claim_not_set(self) -> None:
-        original = HumanMessage(content="Which workspace is active?")
-        messages = [original]
         with patch.object(edit_access, "get_focus_folder", side_effect=OSError("state unavailable")):
-            injected = graph._inject_focus_folder_prompt(messages, None)
-        self.assertIs(injected, messages)
-        self.assertEqual(original.content, "Which workspace is active?")
+            _, seen = self.noted("Which workspace is active?", None)
+        self.assertNotIn("Active Workspace", seen)
 
-    def test_focus_prompt_is_ephemeral_and_uses_configured_focus(self) -> None:
+    def test_focus_prompt_uses_configured_focus(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            original = HumanMessage(content="Please edit the draft")
-            messages = [original]
-            injected = graph._inject_focus_folder_prompt(
-                messages,
-                {"configurable": {"focus_folder": td}},
-            )
-            self.assertIsNot(injected, messages)
-            self.assertEqual(original.content, "Please edit the draft")
-            self.assertIn(str(Path(td).resolve()), injected[0].content)
-            self.assertIn("temporary", injected[0].content)
+            _, seen = self.noted("Please edit the draft", {"configurable": {"focus_folder": td}})
+            self.assertIn(str(Path(td).resolve()), seen)
+            self.assertIn("temporary", seen)
+            self.assertIn("Please edit the draft", seen)

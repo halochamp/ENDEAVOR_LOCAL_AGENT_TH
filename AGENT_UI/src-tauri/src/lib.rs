@@ -86,6 +86,8 @@ pub fn run() {
             commands::show_pin_dialog,
             commands::show_approved_edit_folder_dialog,
             commands::set_compact,
+            commands::start_window_drag,
+            commands::toggle_window_zoom,
             commands::request_exit,
             commands::confirm_dialog,
             commands::models_list,

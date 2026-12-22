@@ -30,7 +30,8 @@
         "apc_template_policy": "qwen35_tool_call",
         "vision_offload": true,
         "block_unused_libs": true,
-        "kv_bits": null
+        "kv_bits": null,
+        "apc_memory_max_gb": 6
       }
     },
     {
@@ -55,7 +56,9 @@
         "vision_offload": true,
         "block_unused_libs": true,
         "repetition_penalty": 1.05,
-        "kv_bits": null
+        "kv_bits": null,
+        "cache_limit_bytes": 268435456,
+        "apc_memory_max_gb": 4
       }
     },
     {
@@ -85,10 +88,11 @@
         "compact_on_base_prefix": true,
         "expert_streaming": true,
         "expert_slots": 64,
-        "expert_idle_slots": 32,
-        "expert_idle_s": 3600,
+        "expert_idle_slots": 8,
+        "expert_idle_s": 1800,
         "prefill_floor_tps": 100,
-        "expert_async_eval": false
+        "expert_async_eval": false,
+        "apc_memory_max_gb": 4
       }
     },
     {
@@ -109,12 +113,13 @@
         "apc": "native",
         "apc_enabled": true,
         "apc_exact_cache_entries": 2,
-        "apc_memory_max_gb": 6,
+        "apc_memory_max_gb": 9,
         "apc_template_policy": "native_preserve",
         "vision_offload": true,
         "block_unused_libs": true,
         "kv_bits": null,
-        "prefill_floor_tps": 300
+        "prefill_floor_tps": 300,
+        "cache_limit_bytes": 268435456
       }
     },
     {
@@ -145,7 +150,7 @@
         "apc": "native",
         "apc_enabled": true,
         "apc_exact_cache_entries": 2,
-        "apc_memory_max_gb": 6,
+        "apc_memory_max_gb": 9,
         "apc_template_policy": "qwen38_dflash2_tool_choice",
         "vision_offload": true,
         "block_unused_libs": true,
@@ -181,7 +186,8 @@
         "repetition_penalty": 1.0,
         "kv_bits": null,
         "keep_tool_schema_order": true,
-        "compact_on_base_prefix": true
+        "compact_on_base_prefix": true,
+        "apc_memory_max_gb": 4
       }
     },
     {
@@ -215,10 +221,11 @@
         "compact_on_base_prefix": true,
         "expert_streaming": true,
         "expert_slots": 64,
-        "expert_idle_slots": 32,
-        "expert_idle_s": 3600,
+        "expert_idle_slots": 8,
+        "expert_idle_s": 1800,
         "prefill_floor_tps": 100,
-        "expert_async_eval": false
+        "expert_async_eval": false,
+        "apc_memory_max_gb": 4
       }
     }
   ]

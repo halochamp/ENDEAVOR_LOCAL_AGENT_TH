@@ -37,6 +37,10 @@ log = logging.getLogger("awake_engine")
 TICK_SECONDS = 30
 CHECK_SPACING_SECONDS = 60          # min spacing between file/screen condition checks
 MAX_CONSECUTIVE_ERRORS = 3
+# A turn that failed only because the model server was down (stopped, restarting) says nothing about the watcher
+# itself, so it must not count toward the auto-pause. Must stay a substring of agent_server._turn_error_text's
+# connection-error text.
+MODEL_DOWN_MARKER = "เชื่อมต่อ model server ไม่ได้"
 LOCK_STALE_SECONDS = 90             # heartbeat older than this → other engine may take over
 # Daily times= trigger: skip-missed policy, not catch-up. A target time only
 # fires if the engine observes it within this many minutes AFTER the target
@@ -59,9 +63,60 @@ else:
                         "ผ่านคำตอบ + display notification แทน ห้ามแกล้งทำ)")
 
 
-def registry_path() -> Path:
+AWAKE_DIRNAME = "_awake"
+# Awake's state files used to sit in the workspace root, where a clean-up of "stray" files can delete live state; they
+# now live together in workspace/_awake/. The lock files hold flocks and the engine file a pid, but a flock follows the
+# inode, so moving them keeps the single-engine guarantee intact.
+_LEGACY_STATE_FILES = ("watchers.json", "watchers.lock", "watchers.engine", "awake_notice.json", "awake_notice.lock")
+_migrated_folders: set[str] = set()
+_migration_lock = threading.Lock()
+
+
+def _move_into(old: Path, new: Path) -> None:
+    """Move one file without ever overwriting an existing target.
+
+    A hard link is atomic and fails if the target exists; the old name is unlinked afterwards (the inode, and any
+    flock on it, is unchanged).  On a filesystem that cannot hard-link (EPERM/ENOTSUP) fall back to a rename, still
+    guarded by an existence check, so the state is never left behind while the registry path points elsewhere."""
+    try:
+        os.link(old, new)
+        os.unlink(old)
+    except FileExistsError:
+        log.warning("awake: %s exists in both %s and %s; left the old copy untouched", old.name, old.parent, new.parent)
+        return
+    except OSError:
+        if new.exists():
+            log.warning("awake: %s exists in both %s and %s; left the old copy untouched", old.name, old.parent, new.parent)
+            return
+        os.rename(old, new)
+    log.info("awake: moved %s into %s", old.name, new.parent)
+
+
+def awake_dir() -> Path:
+    """workspace/_awake/ -- every Awake state file lives here.
+
+    The first call in a process (per workspace) moves state files left in the workspace root, one by one; a file that
+    is already here is never overwritten."""
     from config import WORKSPACE
-    return Path(WORKSPACE) / "watchers.json"
+    root = Path(WORKSPACE)
+    folder = root / AWAKE_DIRNAME
+    key = str(folder)
+    if key not in _migrated_folders:
+        with _migration_lock:
+            if key not in _migrated_folders:
+                folder.mkdir(parents=True, exist_ok=True)
+                for name in _LEGACY_STATE_FILES:
+                    if (root / name).is_file():
+                        try:
+                            _move_into(root / name, folder / name)
+                        except OSError as exc:
+                            log.warning("awake: could not move %s into %s: %s", root / name, folder, exc)
+                _migrated_folders.add(key)
+    return folder
+
+
+def registry_path() -> Path:
+    return awake_dir() / "watchers.json"
 
 
 def _now_iso() -> str:
@@ -98,19 +153,30 @@ class Registry:
         try:
             return json.loads(raw).get("watchers", [])
         except Exception as exc:
-            # A corrupt watchers.json (e.g. an iCloud conflict-copy mangling this
-            # Desktop-synced file mid-write) must not silently look identical to
-            # "no watchers" — the next mutate() would then persist an EMPTY
-            # registry, permanently erasing every standing trigger with no trace
-            # anywhere. Preserve the bad file for recovery and log the loss
-            # instead of swallowing it.
+            # A corrupt watchers.json (e.g. an iCloud conflict-copy
+            # mangling this Desktop-synced file mid-write) must not silently
+            # look identical to "no watchers" — the next mutate() would then
+            # persist an EMPTY registry, permanently erasing every standing
+            # trigger with no trace anywhere. Preserve the bad file for
+            # recovery and log the loss instead of swallowing it.
+            corrupt_path = None
+            preserved = False
             try:
-                corrupt_path = self.path.with_suffix(self.path.suffix + ".corrupt")
+                fd, name = tempfile.mkstemp(prefix=self.path.name + ".corrupt.", dir=self.path.parent)
+                os.close(fd)
+                corrupt_path = Path(name)
                 self.path.replace(corrupt_path)
+                preserved = True
                 log.warning("awake: %s was corrupt (%s) — preserved as %s, starting with an empty registry",
                             self.path, exc, corrupt_path)
             except OSError:
                 log.warning("awake: %s was corrupt (%s) and could not be preserved", self.path, exc)
+            finally:
+                if corrupt_path is not None and not preserved:
+                    try:
+                        corrupt_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             return []
 
     def mutate(self, fn: Callable[[list[dict]], Any]):
@@ -130,7 +196,7 @@ class Registry:
 
 
 # ── Notice channel (one-directional FYI: telegram → ui_max) ──────────────────
-# Telegram always wins ownership (see _owns' priority preemption above), so a
+# Telegram always wins ownership (see _owns' priority preemption below), so a
 # watcher registered from ui_max still fires and delivers through Telegram.
 # This tiny flock-protected sidecar lets ui_max's dormant engine tell the user
 # "this fired, check Telegram" instead of staying silent with no explanation.
@@ -140,8 +206,7 @@ _NOTICE_MAX_ENTRIES = 20
 
 
 def notice_path() -> Path:
-    from config import WORKSPACE
-    return Path(WORKSPACE) / "awake_notice.json"
+    return awake_dir() / "awake_notice.json"
 
 
 def post_notice(watch_id: str, snippet: str, via: str) -> None:
@@ -198,7 +263,12 @@ def drain_notices() -> list[dict]:
 
 
 def restore_notices(entries: list[dict]) -> None:
-    """Restore an undelivered drained batch ahead of notices posted later."""
+    """Put an undelivered drained batch back ahead of newer notices.
+
+    Delivery is at-least-once: if a WebSocket dies after receiving a response
+    but before its matching done event, that entry may be shown again after
+    reconnect. Losing the notice entirely is worse than a possible duplicate.
+    """
     pending = [entry for entry in entries if isinstance(entry, dict)]
     if not pending:
         return
@@ -216,6 +286,7 @@ def restore_notices(entries: list[dict]) -> None:
                 current = []
         except Exception:
             current = []
+        # Failed entries retain priority over notices posted after the drain.
         combined = (pending + current)[:_NOTICE_MAX_ENTRIES]
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(combined, ensure_ascii=False), encoding="utf-8")
@@ -270,6 +341,30 @@ def _owner_pid_alive(owner: str) -> bool:
         return True
 
 
+def _runs_exhausted(watcher: dict) -> bool:
+    """A continuing job (`max_runs` set on an interval watcher) that already used all its runs."""
+    limit = int(watcher.get("max_runs") or 0)
+    return bool(limit and watcher.get("kind") == "every" and not watcher.get("times")
+                and int(watcher.get("runs") or 0) >= limit)
+
+
+def _every_message(watcher: dict) -> str:
+    """The text an interval watcher sends itself. A plain recurring task keeps its old one-line form; a continuing job
+    (`max_runs`) says which run this is, tells the model to resume the same job, and how to stop when it is done."""
+    wid, task = watcher["id"], watcher["task"]
+    limit = int(watcher.get("max_runs") or 0)
+    if not limit:
+        return f"[AWAKE:{wid}] {task}"
+    runs = int(watcher.get("runs") or 0)
+    if runs >= limit:
+        return (f"[AWAKE:{wid}] งานต่อเนื่องครบ {limit} รอบแล้ว watcher ถูกหยุดอัตโนมัติ (งาน: {task}) — "
+                "สรุปความคืบหน้าให้ user และถามว่าจะทำต่อไหม ห้ามตั้ง awake ใหม่เอง")
+    return (f"[AWAKE:{wid}] (งานต่อเนื่อง รอบที่ {runs + 1}/{limit}) {task}\n"
+            f"(ทำงานเดิมต่อจากที่ค้างในบทสนทนานี้ ไม่ต้องเริ่มใหม่; ถ้างานเสร็จครบแล้ว → เรียก "
+            f"awake(action=\"stop\", awake_id=\"{wid}\") แล้วสรุปผลให้ user; "
+            "ถ้ายังไม่เสร็จ → ทำต่อแล้วรายงานความคืบหน้าสั้นๆ)")
+
+
 class AwakeEngine:
     """Ticks in a daemon thread; on trigger, calls fire(watch_id, message) on the host.
 
@@ -297,15 +392,15 @@ class AwakeEngine:
     def _owns(self) -> bool:
         """Claim or keep engine ownership; heartbeat while owning.
 
-        The read-decide-write is done under an flock on the lockfile itself —
-        without it, this was a plain read-then-write: after the Mac wakes from
-        sleep with both a Telegram-bot process and an agent_server process
-        running, both could read the same stale heartbeat within the same tick
-        window, both conclude "the other one is dead", and both write themselves
-        in as owner — ticking (and firing due watchers) concurrently. Two
-        engines calling this at the same instant now simply serialize on the
-        flock; only one sees the fresh heartbeat it just wrote and the other
-        correctly backs off.
+        The read-decide-write is done under an flock on the lockfile itself
+        — without it, this was a plain read-then-write: after the
+        Mac wakes from sleep with both a Telegram-bot process and an
+        agent_server process running, both could read the same stale
+        heartbeat within the same tick window, both conclude "the other one
+        is dead", and both write themselves in as owner — ticking (and firing
+        due watchers) concurrently. Two engines calling this at the same
+        instant now simply serialize on the flock; only one sees the fresh
+        heartbeat it just wrote and the other correctly backs off.
 
         Priority preemption: a `telegram`-owned engine claims regardless of
         the current owner's freshness, as long as that owner isn't ALSO
@@ -354,6 +449,9 @@ class AwakeEngine:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        # Claim synchronously so Telegram priority is effective before start()
+        # returns; the background thread also performs the first real tick
+        # immediately instead of leaving a 30-second startup window.
         self._owns()
         self._thread = threading.Thread(target=self._run, daemon=True, name="awake-engine")
         self._thread.start()
@@ -408,8 +506,9 @@ class AwakeEngine:
                 self._record_error(wid, str(exc))
                 continue
             if message is not None:
-                one_shot = watcher.get("kind") == "once"
-                if one_shot and not self._consume_once(wid):
+                exhausted = _runs_exhausted(watcher)
+                one_shot = watcher.get("kind") == "once" or exhausted
+                if one_shot and not self._consume_once(wid, allow_every=exhausted):
                     continue
                 fired.append(wid)
                 if not one_shot:
@@ -440,7 +539,7 @@ class AwakeEngine:
             due = _parse_iso(watcher.get("last_fire") or watcher.get("created")) \
                 + watcher.get("interval_minutes", 60) * 60
             if now >= due:
-                return f"[AWAKE:{wid}] {task}"
+                return _every_message(watcher)
             return None
         # file/screen checks are rate-limited independently of the 30s tick
         if now - self._last_check.get(wid, 0.0) < CHECK_SPACING_SECONDS:
@@ -495,13 +594,13 @@ class AwakeEngine:
         return None
 
     # ── state updates (each under the registry lock) ──
-    def _consume_once(self, wid: str) -> bool:
+    def _consume_once(self, wid: str, allow_every: bool = False) -> bool:
         """Atomically remove one due one-shot before dispatch; only one engine can win."""
         consumed = [False]
 
         def update(watchers):
             for index, watcher in enumerate(watchers):
-                if watcher.get("id") == wid and watcher.get("kind") == "once" and not watcher.get("paused"):
+                if watcher.get("id") == wid and (watcher.get("kind") == "once" or allow_every) and not watcher.get("paused"):
                     del watchers[index]
                     consumed[0] = True
                     break
@@ -517,19 +616,57 @@ class AwakeEngine:
         self.registry.mutate(update)
 
     def _record_fire(self, wid: str, watcher: dict) -> None:
+        """Record dispatch time only; dispatch is not a successful Agent turn."""
         def update(watchers):
             for w in watchers:
                 if w["id"] == wid:
                     w["last_fire"] = _now_iso()
+                    w["runs"] = int(w.get("runs") or 0) + 1
+        self.registry.mutate(update)
+
+    def record_result(self, wid: str, *, success: bool, error: str = "") -> None:
+        """Persist the asynchronous Agent outcome for a dispatched watcher.
+
+        One-shot watchers have already been consumed before dispatch, so this
+        intentionally does not recreate or retry them after a result arrives.
+        """
+        self._restart_gap_after_turn(wid)
+        if success:
+            self._record_success(wid)
+        else:
+            self._record_error(wid, error or "awake turn failed")
+
+    def _restart_gap_after_turn(self, wid: str) -> None:
+        """A continuing job waits its interval AFTER the previous turn ends, not after it started: a 25-minute turn
+        on a 30-minute interval would otherwise be followed by another fire 5 minutes later."""
+        def update(watchers):
+            for w in watchers:
+                if w.get("id") == wid and w.get("max_runs") and not w.get("paused"):
+                    w["last_fire"] = _now_iso()
+        self.registry.mutate(update)
+
+    def _record_success(self, wid: str) -> None:
+        def update(watchers):
+            for w in watchers:
+                if w.get("id") == wid and not w.get("paused"):
                     w["consecutive_errors"] = 0
+                    w.pop("last_error", None)
         self.registry.mutate(update)
 
     def _record_error(self, wid: str, error: str) -> None:
+        if MODEL_DOWN_MARKER in error:
+            def note(watchers):
+                for w in watchers:
+                    if w.get("id") == wid and not w.get("paused"):
+                        w["last_error"] = error[:200]
+            self.registry.mutate(note)
+            log.info("awake: %s failed because the model server is down; not counted toward auto-pause", wid)
+            return
         paused_task = [None]
 
         def update(watchers):
             for w in watchers:
-                if w["id"] == wid:
+                if w.get("id") == wid and not w.get("paused"):
                     w["consecutive_errors"] = w.get("consecutive_errors", 0) + 1
                     w["last_error"] = error[:200]
                     if w["consecutive_errors"] >= MAX_CONSECUTIVE_ERRORS:

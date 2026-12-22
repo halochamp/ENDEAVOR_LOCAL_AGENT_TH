@@ -130,7 +130,7 @@ agent: [วางแผน → ค้นหาหลายมุม → อ่�
 
 - โฟลเดอร์ `AGENT_UI/` — desktop app แยกหน้าต่างจริง (Rust + Tauri 2, ธีมสว่าง, แถบเมนูซ้าย) พร้อม **Workspace**, **Active Workspace**, **ประวัติ**, **Activity**, streaming chat, file attachment, persistent **Pin File**, **แอป** (Text to Speech / PDF → Markdown / แปลเป็นไทย), **Model** และ **ตั้งค่า**
 - **เลย์เอาต์**: Workspace / Active / ประวัติ / Activity แบ่งจอกับแชตเพื่อให้เห็นชื่อไฟล์ระหว่างคุย ส่วน ตั้งค่า, Model และหน้าแอปเต็มจอ; ปุ่ม **แชต** ปิดหน้าเต็มจอกลับมาที่แชต, ปุ่ม **แอป** เปิดแอปที่ใช้ล่าสุด
-- หน้า **Model** แสดงโมเดลที่รองรับ 4 ตัว (ขนาดไฟล์ + RAM ที่ใช้เทียบกับ RAM เครื่องนี้ + สถานะ) และดาวน์โหลดทีละตัวได้ (ปิดแอปแล้วโหลดต่อจากเดิม, pin commit ของ Hugging Face); โมเดลที่ดาวน์โหลดแล้วเท่านั้นที่ขึ้นในรายการเลือกโมเดลของหน้าตั้งค่า. รายการเลือกในหน้าตั้งค่าเป็น **slot** (โมเดล + วิธีรัน) จาก `model_slots.json` เช่น AR ปกติ, SSD Stream หรือ DFlash2 สำหรับ 27B; ไม่มี MTP. ตัวเลข RAM เป็นค่าที่วัดจริงเท่านั้น (ตอนนี้วัดแล้วเฉพาะ 27B); โมเดลที่ยังไม่ได้วัดจะแสดง "ยังไม่ได้วัด RAM" แทนการเดา. หน้านี้ตรวจรายการ/ขนาดไฟล์เฉพาะตอนเปิดหน้าหรือกด "รีเฟรช" (ไม่มี timer ถามเครือข่าย)
+- หน้า **Model** แสดงโมเดลที่รองรับ 4 ตัว (ขนาดไฟล์ + RAM ที่ใช้เทียบกับ RAM เครื่องนี้ + สถานะ) และดาวน์โหลดทีละตัวได้ พร้อมความเร็วและเวลาที่เหลือโดยประมาณ (ปิดแอปแล้วโหลดต่อจากเดิม, การโหลดที่ค้างจะเริ่มต่อเอง, pin commit ของ Hugging Face); ลบโมเดลหรือไฟล์ที่โหลดไม่จบได้จากหน้านี้ โดยถามยืนยันพร้อมบอกขนาดก่อนเสมอ (ลบโมเดลที่กำลังใช้อยู่ไม่ได้); โมเดลที่ดาวน์โหลดแล้วเท่านั้นที่ขึ้นในรายการเลือกโมเดลของหน้าตั้งค่า. รายการเลือกในหน้าตั้งค่าเป็น **slot** (โมเดล + วิธีรัน) จาก `model_slots.json` เช่น AR ปกติ, SSD Stream หรือ DFlash2 สำหรับ 27B; ไม่มี MTP. ตัวเลข RAM เป็นค่าที่วัดจริงเท่านั้น (ตอนนี้วัดแล้วเฉพาะ 27B); โมเดลที่ยังไม่ได้วัดจะแสดง "ยังไม่ได้วัด RAM" แทนการเดา. หน้านี้ตรวจรายการ/ขนาดไฟล์เฉพาะตอนเปิดหน้าหรือกด "รีเฟรช" (ไม่มี timer ถามเครือข่าย)
 - พิมพ์ `@` ในช่องข้อความเพื่อ tag ไฟล์จาก Workspace ได้โดยตรง เช่น `@world.doc สรุปไฟล์ให้หน่อย`; autocomplete รองรับไฟล์ในโฟลเดอร์ย่อยและชื่อซ้ำจะใช้ relative path เพื่อไม่เดาผิด. Backend ตรวจ canonical path ซ้ำก่อนส่ง grounding ให้ Agent จึงกัน `../`/symlink escape ได้
 - `/skill <คำสั่ง>` รันหนึ่ง turn ภายใต้ skill นั้นโดยไม่เปลี่ยนโหมดถาวร และใช้ร่วมกับ `@ไฟล์` ใน Active Workspace ได้ในข้อความเดียว เช่น `/research สรุป @report.pdf`; เมื่อมี `@` อยู่ใต้ caret ระบบเสนอไฟล์ก่อน และการเลือกคำสั่งจะแทนที่เฉพาะ token `/…` ต้นข้อความ ส่วนที่เหลือไม่หาย. `/skill` เปล่า ๆ ยังเป็นการเปิด/ปิดโหมดเหมือนเดิม และ skill ที่มีเครื่องมือเฉพาะต้องเปิดเป็นโหมด
 - แผง **Activity** แสดง log ของการทำงานเรียงจาก **ล่าสุดไปเก่าสุด** เป็นการ์ดต่อ turn: ทุก tool call แสดง arguments, สถานะ (กำลังทำงาน/เสร็จแล้ว/ไม่สำเร็จ) และตัวอย่างผลลัพธ์ ข้อความยาวย่อไว้พร้อมปุ่ม "มีต่อ"; ระหว่างเรียก tool แชตแสดงสถานะเป็นข้อความ (`กำลังใช้ bash`) ไม่ใช่แอนิเมชัน. arguments/ผลลัพธ์ผ่านการ redact ความลับ (token, password, private key, URL ที่มี credential, base64) ก่อนเสมอ
@@ -153,6 +153,7 @@ agent: [วางแผน → ค้นหาหลายมุม → อ่�
 - `Standalone`: TH ใช้ owner launcher ของตัวเอง, refuse foreign listener, pin `request.model` ให้ตรง owner model และ watchdog จะกู้เฉพาะ server ที่หายขณะที่ desired state=`running`
 - `Shared MAX test server`: ตรวจ process signature ของ Agent MAX VLM + `/health` ก่อน attach; Model ถูกล็อกตาม MAX และ Start/Stop/Reset/Watchdog ถูกปิดทั้งหมด. Generic external listener จะไม่ถูก adopt
 - ถ้าเปิด TH ขณะที่ MAX VLM ครอบครอง port ที่ TH ตั้งไว้ (default `:8085`) และตรวจยืนยันว่าเป็น MAX จริง TH จะ auto-attach read-only; ถ้า MAX ย้าย port ผู้ใช้ตั้ง Shared MAX port ตามได้
+- ลากแถบบนสุดเพื่อย้ายหน้าต่าง ดับเบิลคลิกเพื่อขยาย/คืนขนาด
 - ปิดแอป = ปิดเฉพาะ `agent_server.py`; model server standalone ยังคงอยู่ตาม durable owner intent. ใช้ Stop ใน Settings หรือ `agent_stop.command` เมื่อต้องการปิด TH model server
 - ทุกโมเดลใน registry ปัจจุบันส่งภาพผ่านเส้นทาง native ของ `mlx-vlm` และความสามารถด้านภาพยังตรวจด้วย capability probe ตอนรัน; ถ้า backend ตอบว่าเป็น text-only `read_image` จะ fallback เป็น full OCR และ `computer` จะ fail closed
 
@@ -217,11 +218,15 @@ START → react (agent คุมเองทั้งหมด) → END
 | **`translate_documents.py`** | pipeline แปลเอกสารเป็นภาษาไทยแบบมี checkpoint (พัก/ทำต่อ/ยกเลิก) สำหรับ tab Translate |
 | **`activity_text.py`** | redact และจำกัดขนาด arguments/ผลลัพธ์ของ tool ก่อนแสดงใน Activity log |
 | **`runtime_common.py`** | infra ร่วมระหว่าง CLI กับ Desktop app/backend — memory store, liveness check, skill detection (single source of truth ตาม Dual-Path Prohibition) |
-| **`awake_engine.py`** | daemon thread คอยเช็ค standing trigger ที่ตั้งไว้ผ่าน `awake` tool (file/every/times/once) — fire แล้วส่ง query เข้า agent เองโดยไม่ต้องมีคนพิมพ์ |
+| **`context_budget.py`** | นับ token ของ context, เพดานตามโมเดลและ RAM, จุด compact |
+| **`awake_engine.py`** | daemon thread คอยเช็ค standing trigger ที่ตั้งไว้ผ่าน `awake` tool (file/every/times/once) — fire แล้วส่ง query เข้า agent เองโดยไม่ต้องมีคนพิมพ์; สถานะเก็บที่ `workspace/_awake/` |
 
 ### Context & Memory Management
 
-- **Context trimming**: ตัดข้อความเก่าทิ้งเมื่อ conversation ยาวเกิน `CONTEXT_MAX_CHARS` (default 200K chars ≈ 50K tokens) — กัน context overflow บน session ยาว
+- **นับ context เป็น token จริง** (`context_budget.py`): รวม system prompt, คำอธิบายเครื่องมือ และบทสนทนา โดยเทียบกับจำนวนที่ model server รายงานกลับมาทุกคำขอ จึงใช้ได้กับ tokenizer ของทุกโมเดล. เพดานคือ `CONTEXT_MAX_TOKENS` (128,000) หรือน้อยกว่านั้นตาม RAM ของเครื่องและโมเดลที่เลือก (ไม่ต่ำกว่า 40,000)
+- **แถบ context** ใน Desktop app อัปเดตทุกวินาทีระหว่างตอบ: แดง = system prompt, ส้ม = เครื่องมือ, เหลือง = บทสนทนา. เลือกจุด compact อัตโนมัติได้ที่ 30–80% (ค่าเริ่มต้น 50%); ถ้ายังเกินเพดาน ข้อความเก่าสุดจะถูกตัดออกครั้งเดียวเป็นก้อนใหญ่ เพื่อไม่ให้ prompt cache เสียทุกเทิร์น
+- **Prompt คงที่ทุก byte**: วันที่ สถานะ context และคำสั่งเสริมของแต่ละเทิร์นถูกบันทึกติดกับข้อความของเทิร์นนั้น ไม่เขียนใหม่ในเทิร์นถัดไป เทิร์นต่อไปจึงอ่านเฉพาะส่วนที่เพิ่มมา
+- **เพดาน RAM** (`scripts/ram_limit.py`): model server + agent ใช้รวมกันไม่เกิน **RAM เครื่อง − 4 GB** (16→12, 32→28 GB; ตั้งเองได้ด้วย `ENDEAVOR_RAM_LIMIT_GB`). เมื่อใกล้เต็มจะคืน buffer ลดช่อง expert และทิ้ง cache เก่าก่อน ถ้ายังเกินจึงหยุดคำขอนั้นพร้อมบอกเหตุผลในแชต
 - **Web cache**: ผลลัพธ์จาก `web_search` / `browse_url` / `browser_use` ถูกเก็บ raw ไว้ใน process memory แยกจาก message history — agent เห็นแค่ evidence สั้น ๆ ที่โค้ดคัดจากหน้าเว็บให้ตรงกับคำถาม (ไม่มี LLM สรุปคั่นกลาง) แล้วเรียก `recall_web` ถ้าต้องการเนื้อหาดิบเชิงลึก
 - **Persistent memory**: `remember` tool เขียนข้อเท็จจริงสำคัญลง `logs/memory.md` ข้าม session
 - **Conversation history**: เก็บผ่าน LangGraph `SqliteSaver` (`logs/history.db`) — `/history` ใน CLI โหลดกลับมาได้
@@ -355,7 +360,7 @@ Agent เลือก tool เองตาม docstring ของแต่ละ
 |---|---|
 | `remember` | บันทึกข้อมูลผู้ใช้ลง local `memory.md` เมื่อเหมาะสม |
 | `speak` | อ่านข้อความออกเสียงผ่าน macOS `say` ตามคำขอ |
-| `awake` | ตั้ง standing trigger ที่ทำงานใน future turn ขณะ agent process ยังรัน |
+| `awake` | ตั้ง standing trigger ที่ทำงานใน future turn ขณะ agent process ยังรัน; ใส่ `max_runs` เพื่อทำงานเดิมต่อเป็นรอบ ๆ แล้วหยุดเองเมื่อครบ. เมื่อถึงเวลา แชตจะแสดงคำสั่งที่ agent สั่งตัวเองเป็นข้อความชื่อ "Awake" ก่อนคำตอบ และบอกชัดเจนถ้ารอบนั้นทำไม่สำเร็จ |
 
 ### 🔌 MCP (Model Context Protocol)
 
@@ -389,7 +394,7 @@ Skill mode คือ system prompt + tool set เฉพาะทาง เปิ
 - **Qwen3.8-27B 4-bit (VLM):** โมเดลใหญ่ (น้ำหนักราว 15GB) — ระบบเตือนเมื่อ unified memory ต่ำกว่า **20GB** (เตือนเท่านั้น ไม่บล็อก; แนะนำ 32GB+ เพื่อ headroom ของ KV/APC); native APC ถูกจำกัดที่ 6GB ผ่าน `memory_max_gb` ใน `model_registry.json`. มี slot **DFlash2** (speculative decoding ด้วย drafter) ให้เลือกเพิ่ม
 - **Qwen3.6-35B-A3B Uncensored Heretic 4-bit (MoE):** slot AR โหลดเต็มและเตือนบนเครื่อง RAM <24GB; slot **SSD Stream** ไม่เตือน
 - **Qwen4-35B-A3B 4-bit (MoE, VLM):** ต้องใช้ `mlx-vlm` **0.8.4** ใน env แยก (ดูด้านล่าง); slot AR เตือนบนเครื่อง RAM <24GB, slot **SSD Stream** ไม่เตือน
-- **SSD Stream:** เก็บ expert ของ MoE ไว้บน SSD แล้วอ่านเฉพาะ expert ที่ถูกเลือกเข้ามาทีละ layer ผ่าน CPU (ใน TH ไม่มีทาง GPU resolve และไม่มีการอ่านล่วงหน้าแบบ GPU); ช้ากว่าโหลดเต็มแต่ใช้ RAM น้อยกว่ามาก. ตัวอ่านไฟล์ native (`scripts/qwen4_qio.c`) ถูก compile ด้วย `clang` ตอนใช้ครั้งแรก ถ้าไม่มี clang จะใช้ Python `os.preadv` แทน (ติดตั้ง clang ด้วย `xcode-select --install`). ดัดแปลงจาก AiiStream Q4 (Apache-2.0)
+- **SSD Stream:** เก็บ expert ของ MoE ไว้บน SSD แล้วอ่านเฉพาะ expert ที่ถูกเลือกเข้ามาทีละ layer ผ่าน CPU (ใน TH ไม่มีทาง GPU resolve และไม่มีการอ่านล่วงหน้าแบบ GPU); ช้ากว่าโหลดเต็มแต่ใช้ RAM น้อยกว่ามาก. ตัวอ่านไฟล์ native (`scripts/qwen4_qio.c`) ถูก compile ด้วย `clang` ตอนใช้ครั้งแรก ถ้าไม่มี clang จะใช้ Python `os.preadv` แทน (ติดตั้ง clang ด้วย `xcode-select --install`). ดัดแปลงจาก AiiStream Q4 (Apache-2.0). เมื่อไม่ได้ใช้ 30 นาทีจะลดช่อง expert ใน RAM เหลือ 8 ต่อ layer แล้วขยายกลับเองเมื่อมีคำถามใหม่
 - ปริมาณ RAM ที่ใช้จริงขึ้นกับ context length, KV cache, tools และโปรแกรมอื่นที่เปิดพร้อมกัน ตัวเลขข้างต้นจึงเป็นแนวทางสำหรับการใช้งาน Agent ไม่ใช่เพียงการโหลด weights ให้สำเร็จ
 - Python 3.11 via conda (`mlx` env)
 - `mlx-vlm` **0.7.10 ขึ้นไป** (ปักไว้ใน `install_library/requirements.txt`) — launcher ของ Agent TH ปฏิเสธการเปิด server ถ้าเวอร์ชันเก่ากว่านี้ หาก env ของ agent มี mlx-vlm เก่ากว่า ให้ตั้ง `V2_MODEL_SERVER_PYTHON` ชี้ไปยัง Python ของ env ที่มี 0.7.10+ (agent ยังรันใน env เดิมได้)
@@ -398,7 +403,7 @@ Skill mode คือ system prompt + tool set เฉพาะทาง เปิ
 
 > **หมายเหตุเรื่องโมเดล:** ค่า default ของโปรเจกต์คือ **Qwen3.5-9B Uncensored** ซึ่งใช้งานได้บน Mac unified memory **16GB**. โมเดล 35B (Qwen3.6 Heretic และ Qwen4) ให้ headroom ด้าน reasoning/planning/tool calling มากกว่า; ถ้าเครื่องมี RAM ต่ำกว่า 24GB Desktop app/CLI จะเตือนก่อน download/load slot AR เท่านั้น ไม่ได้บล็อก หรือเลือก slot SSD Stream แทน
 >
-> ถ้าโมเดลตอบกลับว่างเปล่าหลังใช้เครื่องมือ Agent TH จะลองถามซ้ำหนึ่งครั้งโดยเปิด thinking แบบจำกัด (256 token) ก่อนยอมแสดงข้อความว่าง และเมื่อบทสนทนายาวเกินครึ่งหนึ่งของ context จะ compact ประวัติเก่าให้อัตโนมัติ
+> ถ้าโมเดลตอบกลับว่างเปล่าหลังใช้เครื่องมือ Agent TH จะลองถามซ้ำหนึ่งครั้งโดยเปิด thinking แบบจำกัด (256 token) ก่อนยอมแสดงข้อความว่าง และเมื่อบทสนทนายาวถึงจุดที่เลือกไว้ (ค่าเริ่มต้น 50% ของ context) จะ compact ประวัติเก่าให้อัตโนมัติ
 >
 > CLI `menu` และ Settings ของ Desktop app ใช้ owner config เดียวกันสำหรับ **Model / Think Budget / Model Server Port**; เปลี่ยน Port จากฝั่งใดอีกฝั่งจะอ่านค่าต่อได้ทันที. Settings ของ Desktop app ยังมี **Server Mode / Watchdog / Start / Stop / Reset** เพิ่มเติม. `Standalone` เป็นค่า default, ส่วน `Shared MAX` ใช้ server ทดสอบของ Agent MAX VLM แบบ read-only. env var `V2_MODEL` + `MLX_BASE_URL` ยังเป็น advanced override ที่ล็อก runtime (ดูหัวข้อ [Configuration](#configuration-env))
 
@@ -454,7 +459,9 @@ cp .env.example .env   # ทำให้อัตโนมัติโดย ins
 | Qwen4 Server Python | `V2_MLX_VLM084_SERVER_PYTHON` | absolute path ของ Python ใน env ที่มี `mlx-vlm` 0.8.4 สำหรับ slot ของ Qwen4 (ค่าเริ่มต้น: conda env `mlx_vlm084` ข้าง env ของ agent) |
 | Runtime UI State | `V2_RUNTIME_SETTINGS_PATH` | optional path override สำหรับ Model/Think Budget/Server Mode/Model Server Port config กลางของ CLI + Desktop app |
 | MLX Prefix Cache | `APC_ENABLED`, `APC_EXACT_CACHE_ENTRIES`, `APC_EXACT_PREFIX_GUARD_TOKENS` | ลด prefill/TTFT ของ prefix ที่ซ้ำกัน; cache อยู่ใน memory เท่านั้น — launcher ปิด disk tier ของ mlx-vlm (`APC_DISK_ENABLED=0`) และลบ snapshot เก่าใน `~/.cache/mlx-vlm/apc` ทุกครั้งที่เปิด server |
-| Context Window | `V2_CONTEXT_MAX_CHARS` | ขยาย/ลด session length |
+| Context Window | `V2_CONTEXT_MAX_TOKENS` | เพดาน context เป็น token (ค่าเริ่มต้น 128000; ลดลงเองตาม RAM และโมเดล) |
+| Message Size | `V2_MESSAGE_MAX_CHARS` | ความยาวสูงสุดของข้อความเดียว (ค่าเริ่มต้น 200000 ตัวอักษร) |
+| RAM Limit | `ENDEAVOR_RAM_LIMIT_GB` | เพดาน RAM ของ model server + agent (ค่าเริ่มต้น: RAM เครื่อง − 4 GB) |
 | Agent Server | `AGENT_SERVER_PORT`, `AGENT_SERVER_TOKEN`, `AGENT_AUTH_DISABLED` | ตั้งค่า authenticated backend สำหรับ Desktop app/custom clients |
 | Workspace & Logs | `V2_WORKSPACE`, `V2_LOG_DIR`, `V2_LOG_MAX_ENTRIES` | path สำหรับไฟล์งานและ log |
 | File & Vision Batch | `V2_READ_FILE_BATCH_MAX_FILES`, `V2_READ_FILE_BATCH_MAX_CHARS` | จำกัดจำนวนไฟล์และขนาดผลรวมของ parallel `read_file` batch; `read_image` จำกัด 10 ภาพต่อ batch ตาม vision turn budget |

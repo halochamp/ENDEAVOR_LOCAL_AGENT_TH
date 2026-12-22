@@ -14,8 +14,9 @@ import logging
 import os
 from langgraph.prebuilt import create_react_agent, ToolNode
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from config import CONTEXT_MAX_CHARS
 
+import context_budget
+from context_budget import ctx_stats  # noqa: F401  (re-exported for graph.py and the front ends)
 from llm import build_llm
 from runtime_common import ToolLoopDetected
 from tools import ALL_TOOLS
@@ -351,28 +352,19 @@ _DIRECT_VISION_OVERLAY = (
     "- computer requires a vision-capable model.  If it returns [unsupported] because the current model is text-only, tell the user clearly and do not substitute OCR or retry desktop actions.\n"
 )
 
-# Shared per-turn context stats — updated by graph.py before each react_node invocation
-ctx_stats: dict = {
-    "chars": 0,
-    "max_chars": CONTEXT_MAX_CHARS,
-    "cooldown": False,      # True after compact — wait for pct < 70% before next compact
-    "compact_msg": None,    # set to int (n_msgs) when compact fires; endeavor_agent.py reads + clears
-    "compact_before": 0,    # chars before compact (for UI display)
-}
-
-
 def get_system_prompt() -> str:
     """Return the system prompt injected in the last build_react_agent call — for logging."""
     return _BUILT_PROMPT
 
 
 # Set by build_react_agent so recovery helpers can rebuild the live request
-# boundary (same system text, same ctx note/vision render, same tool schemas)
+# boundary (same system text, same notes/vision render, same tool schemas)
 # instead of approximating it. A matching prefix is what lets the local server's
 # prompt cache reuse the expensive main-request prefill.
 _ACTIVE_PROMPT_RENDERER = None
 _ACTIVE_TOOLS: list = []
 _ACTIVE_THINKING: bool = True
+_STATIC_REQUEST: tuple[str, list] | None = None
 
 
 def active_static_thinking() -> bool:
@@ -382,6 +374,17 @@ def active_static_thinking() -> bool:
     helper that flips it shares no cached prefix with the main agent.
     """
     return bool(_ACTIVE_THINKING)
+
+
+def active_static_request() -> tuple[str, list] | None:
+    """(system prompt, tool schemas) every request of the running agent starts with; None before an agent is built."""
+    global _STATIC_REQUEST
+    if not _BUILT_PROMPT:
+        return None
+    if _STATIC_REQUEST is None:
+        from langchain_core.utils.function_calling import convert_to_openai_tool
+        _STATIC_REQUEST = (_BUILT_PROMPT, [convert_to_openai_tool(tool) for tool in _ACTIVE_TOOLS])
+    return _STATIC_REQUEST
 
 
 def active_tools() -> list:
@@ -402,10 +405,9 @@ def render_active_prompt(messages: list) -> list:
     return [SystemMessage(content=_BUILT_PROMPT)] + list(messages)
 
 
-def _make_ctx_note() -> str:
-    chars = ctx_stats["chars"]
-    max_c = ctx_stats["max_chars"]
-    pct = chars / max_c * 100 if max_c > 0 else 0
+def make_ctx_note() -> str:
+    """Date and context fill for the model. Built once per turn and kept with that turn's message (see turn_notes)."""
+    pct = context_budget.ctx_stats["tokens"] / context_budget.max_tokens() * 100
     if pct >= 90:
         bucket = "NEAR LIMIT: be concise, avoid long code blocks"
     elif pct >= 70:
@@ -416,6 +418,51 @@ def _make_ctx_note() -> str:
         bucket = "ok"
     today = datetime.date.today().strftime("%Y-%m-%d")
     return f"\n\n[Today: {today}] [Context window: {bucket}]"
+
+
+# What the agent adds to a user message for the model (Active Workspace, a directive, the date) stays with that message for
+# good. The server reuses its prompt cache only for a byte-identical beginning, so a note that moved to the newest message on
+# every turn made it read the whole conversation again. The notes live in ``additional_kwargs``: ``content`` stays exactly what
+# the user typed, for the history view, the summarizer and every check that reads the request.
+_TURN_NOTES = "_turn_notes"
+
+
+def with_turn_notes(message, before: str = "", after: str = ""):
+    """The message with this turn's notes attached (same id, same content)."""
+    return message.model_copy(update={"additional_kwargs": {
+        **(message.additional_kwargs or {}), _TURN_NOTES: {"before": before, "after": after}}})
+
+
+def turn_notes(message) -> dict | None:
+    return (getattr(message, "additional_kwargs", None) or {}).get(_TURN_NOTES)
+
+
+def render_turn_notes(messages: list) -> list:
+    """The messages as the model reads them: each user message with the notes of its own turn. Pure."""
+    from langchain_core.messages import HumanMessage
+    out = []
+    for m in messages:
+        notes = turn_notes(m) if _is_human_message(m) else None
+        if notes:
+            before, after = notes.get("before") or "", notes.get("after") or ""
+            if isinstance(m.content, list):
+                content = ([{"type": "text", "text": before}] if before else []) + list(m.content) + (
+                    [{"type": "text", "text": after}] if after else [])
+            else:
+                content = f"{before}{m.content}{after}"
+            kwargs = {k: v for k, v in m.additional_kwargs.items() if k != _TURN_NOTES}
+            m = HumanMessage(content=content, id=getattr(m, "id", None), additional_kwargs=kwargs)
+        out.append(m)
+    return out
+
+
+def _start_with_user(messages: list) -> list:
+    """After a compaction the history starts with the AI summary, but some chat templates print the tool schemas just before
+    the FIRST user message: they would move behind the summary and the cached system prompt + tools would be read again."""
+    from langchain_core.messages import HumanMessage
+    if not messages or _is_human_message(messages[0]):
+        return messages
+    return [HumanMessage(content="[Earlier conversation: summarized in the next message]"), *messages]
 
 
 def prepare_turn_vision_messages(messages: list) -> list:
@@ -502,31 +549,28 @@ def build_react_agent(checkpointer=None, memory: str = "", tools=None, **llm_ove
             "\n- Never fabricate or guess data that requires internet access"
         )
 
-    global _BUILT_PROMPT, _ACTIVE_PROMPT_RENDERER, _ACTIVE_TOOLS, _ACTIVE_THINKING
+    global _BUILT_PROMPT, _ACTIVE_PROMPT_RENDERER, _ACTIVE_TOOLS, _ACTIVE_THINKING, _STATIC_REQUEST
     system = _active_system_template() + _DIRECT_VISION_OVERLAY
     base_prompt = (f"## Your memory about this user:\n{memory}\n\n---\n\n" + system + offline_note) if memory else (system + offline_note)
     _BUILT_PROMPT = base_prompt
 
-    # Dynamic prompt callable — injects published pixels and ctx_note into the
-    # last HumanMessage (not system), so image tool output is visible in the
-    # same outer turn while the system message stays byte-identical.
+    # Renders the conversation for the model. Everything here depends only on the message sequence, so the next request starts
+    # with the bytes of this one and the server's prompt cache is reused (tests/test_prompt_stability.py). Published pixels
+    # are the exception: they are shown during their own turn only.
     def dynamic_prompt(state: dict) -> list:
-        from langchain_core.messages import HumanMessage
-        msgs = prepare_turn_vision_messages(list(state.get("messages", [])))
-        ctx_note = _make_ctx_note()
-        for i in range(len(msgs) - 1, -1, -1):
-            if isinstance(msgs[i], HumanMessage):
-                m = msgs[i]
-                if isinstance(m.content, list):
-                    new_content = list(m.content) + [{"type": "text", "text": ctx_note}]
-                else:
-                    new_content = m.content + ctx_note
-                msgs[i] = HumanMessage(content=new_content, id=getattr(m, "id", None))
-                break
+        msgs = list(state.get("messages", []))
+        if msgs and isinstance(msgs[-1], ToolMessage):   # the step that asked for these tools: the server counted it
+            asked = next((m for m in reversed(msgs) if isinstance(m, AIMessage)), None)
+            context_budget.note_usage(getattr(asked, "usage_metadata", None))
+        msgs = prepare_turn_vision_messages(render_turn_notes(msgs))
+        msgs = _start_with_user(context_budget.fit_window(msgs))
+        context_budget.note_request(msgs)
         return [_SM(content=base_prompt)] + msgs
 
     _ACTIVE_PROMPT_RENDERER = dynamic_prompt
     _ACTIVE_TOOLS = list(active_tools)
+    _STATIC_REQUEST = None
+    context_budget.forget_static()
     _ACTIVE_THINKING = (getattr(llm, "extra_body", None) or {}).get("enable_thinking", True) is not False
 
     tool_node = ToolNode(active_tools, wrap_tool_call=_guard_tool_call)

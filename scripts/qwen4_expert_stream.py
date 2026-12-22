@@ -446,7 +446,7 @@ class _Stacks:
 
 class _StreamState:
     def __init__(self, layers: int, stacks: _Stacks, pools: list[_Pool], *, active_slots: int,
-                 idle_slots: int | None = None, idle_s: float = 3600.0, async_decode: bool = True,
+                 idle_slots: int | None = None, idle_s: float = 1800.0, async_decode: bool = True,
                  base_slots: list[int] | None = None, prefill_slots: int | None = None,
                  prefill_min_tokens: int = 8192):
         self.layers = layers
@@ -475,6 +475,9 @@ class _StreamState:
         self.prefill_slots = prefill_slots
         self.prefill_min_tokens = prefill_min_tokens
         self._prefill_run = 0
+        # Near the RAM limit scripts/ram_limit.py sets ``pressure``: the pools work at ``pressure_slots`` until it is cleared.
+        self.pressure = False
+        self.pressure_slots = prefill_slots or max(idle_slots or active_slots, active_slots // 2)
         self.idle_s = idle_s
         self.last_used = time.time()
         self.resizes = 0
@@ -504,6 +507,10 @@ class _StreamState:
     def wake(self, layer: int = 0, tokens: int = 1) -> None:
         """Called under ``lock`` at the start of every forward call (``tokens`` = the chunk length at this layer)."""
         self.last_used = time.time()
+        if self.pressure and self.pressure_slots < self.active_slots:
+            if self.current_slots != self.pressure_slots:
+                self._resize_all(self.pressure_slots, "pressure")
+            return
         if self.prefill_slots and self.prefill_slots < self.active_slots:
             if tokens > 1:
                 if layer == 0:
@@ -703,7 +710,7 @@ def install_expert_streaming(
     idle_slots: int | None = None,
     prefill_slots: int | None = None,
     prefill_min_tokens: int = 8192,
-    idle_s: float = 3600.0,
+    idle_s: float = 1800.0,
     async_decode: bool = True,
     slot_profile: list[int] | None = None,
 ) -> ExpertStreamHandle:

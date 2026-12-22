@@ -40,14 +40,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from activity_text import arguments_preview, result_preview
 from agent_log import AgentLogger
-from awake_engine import AwakeEngine, Registry, drain_notices, restore_notices
+from awake_engine import MODEL_DOWN_MARKER, AwakeEngine, Registry, drain_notices, restore_notices
 import config as _config
 import pdf_to_text
 import text_to_speech
 import translate_documents
 import user_settings
 from config import (
-    RECURSION_LIMIT, WORKSPACE, CONTEXT_MAX_CHARS, SERVER_PORT, AUTH_DISABLED,
+    RECURSION_LIMIT, WORKSPACE, MESSAGE_MAX_CHARS, SERVER_PORT, AUTH_DISABLED,
     READ_FILE_MAX_BYTES, READ_FILE_AUDIO_VIDEO_MAX_BYTES,
     get_model, get_thinking_budget, get_runtime_settings, set_runtime_settings,
     get_mlx_base_url, get_server_mode, get_server_port,
@@ -67,7 +67,10 @@ from model_runtime import (
 import graph as _graph
 import planner as _planner
 from graph import build_graph, force_compact, rewarm_after_compact, summarize_history
-from react import get_system_prompt, ctx_stats as _ctx_stats
+from react import get_system_prompt, render_turn_notes as _render_turn_notes
+import context_budget
+from context_budget import ctx_stats as _ctx_stats
+from llm import ThinkingChunk
 from runtime_model import (
     active_local_mlx_model as _active_local_mlx_model,
     model_from_process_command as _model_from_process_command,
@@ -892,7 +895,12 @@ def _generation_run_cleanup(run_ids) -> None:
             _generation_active_runs.discard(str(run_id or "default"))
 
 
-def _mark_generation_token(now: float | None = None) -> None:
+_generation_thinking = False     # the newest generated token belongs to the model's thinking
+
+
+def _mark_generation_token(now: float | None = None, *, thinking: bool = False) -> None:
+    global _generation_thinking
+    _generation_thinking = thinking
     stamp = time.monotonic() if now is None else float(now)
     cutoff = stamp - _GENERATION_RATE_WINDOW_SECONDS
     with _generation_token_lock:
@@ -931,6 +939,8 @@ def _callback_has_generation_payload(token: str, kwargs: dict) -> bool:
     if token:
         return True
     chunk = kwargs.get("chunk")
+    if isinstance(chunk, ThinkingChunk):
+        return True
     message = getattr(chunk, "message", None)
     if message is None:
         return False
@@ -1080,6 +1090,35 @@ def _collect_system_telemetry() -> dict:
     return data
 
 
+def _ctx_update_event() -> dict:
+    """The context bar: tokens carried now (with what the running request generated so far), ceiling and coloured parts."""
+    tokens, max_tokens = context_budget.snapshot()
+    system_tokens, tool_tokens = context_budget.static_parts()
+    return {"type": "ctx_update", "tokens": tokens, "max_tokens": max_tokens,
+            "system_tokens": system_tokens, "tool_tokens": tool_tokens,
+            "compact_percent": user_settings.compact_percent()}
+
+
+def _recount_context() -> None:
+    """After a start, a model change or a reloaded history nothing has counted the conversation yet."""
+    messages = list((_state.app.get_state(_state.cfg).values or {}).get("messages", []))
+    if _ctx_stats.get("stale"):  # a turn that began meanwhile has fresher numbers
+        context_budget.note_state(_render_turn_notes(messages))
+
+
+async def _set_compact_percent_from_ui(raw: object) -> dict:
+    """Used from the next turn on; no busy check, the running turn has already decided."""
+    error = ""
+    try:
+        await asyncio.to_thread(user_settings.set_compact_percent, raw)
+    except ValueError as exc:
+        error = str(exc)
+    except OSError:
+        log.exception("compact percent not saved")
+        error = "บันทึกไม่สำเร็จ"
+    return {**await asyncio.to_thread(_ctx_update_event), "error": error}
+
+
 async def _system_telemetry_loop() -> None:
     """Publish desktop telemetry cheaply while keeping generation rate responsive."""
     cached: dict | None = None
@@ -1102,10 +1141,21 @@ async def _system_telemetry_loop() -> None:
                     "tokens_per_second_2s": _generation_tokens_per_second(),
                 }
 
+            if _ctx_stats.get("stale") and not _busy.locked():
+                try:
+                    await asyncio.to_thread(_recount_context)
+                except Exception as exc:
+                    _ctx_stats["stale"] = False  # the next turn counts anyway: do not retry every second
+                    log.warning("context recount failed (%s)", type(exc).__name__)
+            context = await asyncio.to_thread(_ctx_update_event)
             if _active_ws is not target:
                 continue
             try:
-                await target.send_json(cached)
+                await target.send_json({
+                    **cached,
+                    "tokens_thinking": _generation_thinking,
+                    **{f"ctx_{key}": value for key, value in context.items() if key != "type"},
+                })
             except Exception:
                 # Connection cleanup remains owned by ws_endpoint's reader/finally.
                 pass
@@ -1236,6 +1286,18 @@ async def _enqueue_awake(watch_id: str, message: str) -> None:
     await _awake_queue.put(watch_id)
 
 
+def _record_awake_result(watch_id: str, *, success: bool, error: str = "") -> None:
+    """Persist a completed queue-worker outcome on the owning Awake engine."""
+    engine = _awake_engine
+    if engine is None:
+        log.error("awake: cannot record %s result; engine is unavailable", watch_id)
+        return
+    try:
+        engine.record_result(watch_id, success=success, error=error)
+    except Exception:
+        log.exception("awake: could not persist %s result", watch_id)
+
+
 async def _awake_queue_worker() -> None:
     """Single consumer draining _awake_queue in FIFO order, one turn at a
     time — this is what gives colliding awake fires in-order execution
@@ -1251,6 +1313,8 @@ async def _awake_queue_worker() -> None:
     while True:
         watch_id = await _awake_queue.get()
         ran = False
+        result_recorded = False
+        failure = "awake turn did not start"
         message = None
         try:
             if getattr(_state, "app", None) is None:
@@ -1259,13 +1323,21 @@ async def _awake_queue_worker() -> None:
             await _busy.acquire()
             try:
                 message = _awake_pending.get(watch_id, "")
-                await _run_awake_turn(watch_id, message)
+                success, failure = await _run_awake_turn(watch_id, message)
+                result_recorded = True
+                _record_awake_result(watch_id, success=success, error=failure)
                 ran = True
             finally:
                 _busy.release()
+        except asyncio.CancelledError:
+            failure = "awake queue worker cancelled before successful completion"
+            raise
         except Exception:
+            failure = "awake queue worker failed before successful completion"
             log.exception("awake: queue worker crashed handling fire(%s)", watch_id)
         finally:
+            if not result_recorded:
+                _record_awake_result(watch_id, success=False, error=failure)
             # A coalesce that lands WHILE _run_awake_turn above is already
             # executing updates _awake_pending with nothing left to consume it
             # — popping unconditionally here would silently discard that newer
@@ -1309,8 +1381,28 @@ async def _deliver_awake_result(watch_id: str, parts: list[str], message: str) -
         await asyncio.get_running_loop().run_in_executor(None, _post_awake_notification, watch_id, snippet)
 
 
-async def _run_awake_turn(watch_id: str, message: str) -> None:
-    """Executes one awake-fired turn's body and delivers the result. `message`
+def _awake_self_command_text(watch_id: str, message: str) -> str:
+    """What the UI shows for a turn Awake started on its own: a header that says so plus the instruction itself (the
+    engine's text without its machine prefix). Without it the user sees an answer with no question."""
+    prefix = f"[AWAKE:{watch_id}]"
+    body = message[len(prefix):].lstrip() if message.startswith(prefix) else message
+    return f"⏰ Awake สั่งตัวเอง [{watch_id}]\n{body}"
+
+
+async def _announce_awake_self_command(watch_id: str, message: str) -> None:
+    """Best effort: a display failure must never fail the turn."""
+    target = _active_ws
+    if target is None:
+        return
+    try:
+        await target.send_json({"type": "awake_command", "watch_id": watch_id,
+                                "content": _awake_self_command_text(watch_id, message)})
+    except Exception:
+        log.warning("awake: could not show the self-command for %s", watch_id)
+
+
+async def _run_awake_turn(watch_id: str, message: str) -> tuple[bool, str]:
+    """Executes one awake-fired turn's body, delivers the result and returns (success, reason it failed). `message`
     is the engine's own text verbatim ("[AWAKE:id] <task>" + any file/screen
     context hints) — passed straight through to _run_agent_sync as the query,
     same as a real user message.
@@ -1323,7 +1415,9 @@ async def _run_awake_turn(watch_id: str, message: str) -> None:
     restarted; a fired turn has nobody watching, so an unattended hang here
     would hold _busy forever and silently 503 every future query."""
     parts: list[str] = []
+    success, failure = False, "worker produced no done/error event"
     try:
+        await _announce_awake_self_command(watch_id, message)
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
         cancel_event = threading.Event()
@@ -1340,20 +1434,27 @@ async def _run_awake_turn(watch_id: str, message: str) -> None:
                 log.error("awake: fire(%s) gave no done/error within %ss — abandoning wait",
                           watch_id, _AWAKE_TURN_TIMEOUT_SEC)
                 cancel_event.set()
+                failure = f"worker gave no done/error within {_AWAKE_TURN_TIMEOUT_SEC}s"
                 break
             etype = event.get("type")
             if etype == "response":
                 parts.append(event.get("content", ""))
             elif etype in ("done", "error", "cancelled"):
+                success = etype == "done"
                 if etype == "error":
-                    log.warning("awake: fire(%s) turn error: %s", watch_id, event.get("msg"))
+                    failure = str(event.get("msg") or "agent turn failed")
+                    log.warning("awake: fire(%s) turn error: %s", watch_id, failure)
+                elif etype == "cancelled":
+                    failure = "agent turn cancelled"
                 break
             # progress/phase — discarded here; no live streaming feed for an
             # awake turn yet.
     except Exception as e:
-        log.warning("awake: fire(%s) run failed: %s", watch_id, e)
+        success, failure = False, f"{type(e).__name__}: {e}"
+        log.warning("awake: fire(%s) run failed: %s", watch_id, failure)
 
-    await _deliver_awake_result(watch_id, parts, message)
+    await _deliver_awake_result(watch_id, parts or ([] if success else [f"⚠ Awake ทำงานไม่สำเร็จ: {failure}"]), message)
+    return success, "" if success else failure
 
 
 # ── Tool detail helper ─────────────────────────────────────────────────────────
@@ -1484,7 +1585,8 @@ class _WSCallback(BaseCallbackHandler):
     def on_llm_new_token(self, token: str, **kwargs) -> None:
         self._check_cancel()
         if _callback_has_generation_payload(token, kwargs):
-            _mark_generation_token()
+            _mark_generation_token(thinking=isinstance(kwargs.get("chunk"), ThinkingChunk))
+            context_budget.note_generated()
         if not token:
             return
         run_key = str(kwargs.get("run_id", "default"))
@@ -1597,6 +1699,19 @@ class _WSCallback(BaseCallbackHandler):
 
 # ── Agent runner (sync, runs in thread) ───────────────────────────────────────
 
+def _turn_error_text(exc: Exception) -> str:
+    """What the chat shows when a turn fails."""
+    if {"APIConnectionError", "ConnectError"} & {cls.__name__ for cls in type(exc).__mro__} \
+            and "APITimeoutError" not in type(exc).__name__:
+        return MODEL_DOWN_MARKER + " (อาจกำลังเริ่มระบบหรือปิดอยู่) รอสักครู่แล้วส่งข้อความเดิมอีกครั้ง"
+    # In a stream the server's own text is only in ``body`` (openai: "An error occurred during streaming").
+    reason = f"{exc} {getattr(exc, 'body', '')}"
+    if "RAM limit" in reason or "APC prefill memory budget" in reason:   # scripts/ram_limit.py; sending it again fails again
+        return ("หยุดคำขอนี้เพราะ Agent TH ใช้ RAM ถึงขีดจำกัดของเครื่อง (RAM ทั้งหมดลบ 4 GB) "
+                "พิมพ์ /compact หรือกด Clear เพื่อลดบทสนทนา หรือเลือกโมเดลที่เล็กลง แล้วส่งข้อความใหม่")
+    return str(exc)
+
+
 def _run_agent_sync(
     query: str,
     q: asyncio.Queue,
@@ -1648,7 +1763,7 @@ def _run_agent_sync(
         cb._cancel_timer()
         _state.logger.error(e, tid)
         log.exception("agent error")
-        loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "msg": str(e)})
+        loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "msg": _turn_error_text(e)})
     finally:
         _generation_run_cleanup(cb._generation_runs)
         cb._generation_runs.clear()
@@ -3338,10 +3453,10 @@ async def ws_endpoint(websocket: WebSocket):
                     **file_context["turn_context"],
                     "focus_folder": focus_folder,
                 } if (file_context["turn_context"] or focus_folder) else None
-                if len(content) > CONTEXT_MAX_CHARS:
+                if len(content) > MESSAGE_MAX_CHARS:
                     await websocket.send_json({
                         "type": "error",
-                        "msg": f"message too large: maximum is {CONTEXT_MAX_CHARS} characters",
+                        "msg": f"message too large: maximum is {MESSAGE_MAX_CHARS} characters",
                     })
                     continue
                 if await _ws_busy_guard(websocket): continue
@@ -3377,6 +3492,8 @@ async def ws_endpoint(websocket: WebSocket):
                                             msg.get("cmd") == "cancel" and
                                             msg.get("run_id") == run_id):
                                         cancel_event.set()
+                                    elif msg.get("type") == "set_compact_percent":  # can be changed while a turn runs
+                                        await websocket.send_json(await _set_compact_percent_from_ui(msg.get("percent")))
                                 except Exception:
                                     ws_alive = False
                             else:
@@ -3384,7 +3501,7 @@ async def ws_endpoint(websocket: WebSocket):
                                 try: await ws_fut
                                 except (asyncio.CancelledError, Exception): pass
                             # Handle queue event
-                            if q_fut in done:
+                            if q_fut.done():  # not "in done": it may finish while a message above is answered
                                 event = q_fut.result()
                                 if ws_alive:
                                     try:
@@ -3422,13 +3539,9 @@ async def ws_endpoint(websocket: WebSocket):
                         "type": "compact_result",
                         "cut": compact_n,
                         "before": _ctx_stats.get("compact_before", 0),
-                        "after": _ctx_stats.get("chars", 0),
+                        "after": context_budget.snapshot()[0],
                     })
-                await websocket.send_json({
-                    "type": "ctx_update",
-                    "chars": _ctx_stats.get("chars", 0),
-                    "max_chars": CONTEXT_MAX_CHARS,
-                })
+                await websocket.send_json(await asyncio.to_thread(_ctx_update_event))
 
             elif msg_type == "command":
                 cmd = data.get("cmd", "").strip().lower()
@@ -3436,12 +3549,9 @@ async def ws_endpoint(websocket: WebSocket):
                     if await _ws_busy_guard(websocket): continue
                     async with _busy:
                         _state.clear()
-                        _ctx_stats["chars"] = 0
+                        await asyncio.to_thread(context_budget.note_state, [])
                     await websocket.send_json({"type": "clear_ok"})
-                    await websocket.send_json({
-                        "type": "ctx_update", "chars": 0,
-                        "max_chars": CONTEXT_MAX_CHARS,
-                    })
+                    await websocket.send_json(await asyncio.to_thread(_ctx_update_event))
                 elif cmd == "/compact":
                     if await _ws_busy_guard(websocket): continue
                     async with _busy:
@@ -3451,18 +3561,13 @@ async def ws_endpoint(websocket: WebSocket):
                     if "error" in result:
                         await websocket.send_json({"type": "compact_result", "error": result["error"]})
                     else:
-                        _ctx_stats["chars"] = result["after"]
                         await websocket.send_json({
                             "type": "compact_result",
                             "cut": result["cut"],
                             "before": result["before"],
                             "after": result["after"],
                         })
-                        await websocket.send_json({
-                            "type": "ctx_update",
-                            "chars": result["after"],
-                            "max_chars": CONTEXT_MAX_CHARS,
-                        })
+                        await websocket.send_json(await asyncio.to_thread(_ctx_update_event))
                         _seed_msgs = list(_state.app.get_state(_state.cfg).values.get("messages", []))
                         threading.Thread(
                             target=rewarm_after_compact,
@@ -3477,6 +3582,7 @@ async def ws_endpoint(websocket: WebSocket):
                         loaded_msgs, loaded_chars, total_pairs = _load_history_pairs(_state._saver)
                         if loaded_msgs:
                             _state.app.update_state(_state.cfg, {"messages": loaded_msgs})
+                            _ctx_stats["stale"] = True
                         loaded_pairs = sum(1 for m in loaded_msgs if hasattr(m, "type") and m.type == "human")
                         _hist_cfg = {"recursion_limit": RECURSION_LIMIT, "configurable": {"thread_id": _MEMORY_THREAD}}
                         hist = summarize_history(_state.app, _hist_cfg)
@@ -3618,6 +3724,8 @@ async def ws_endpoint(websocket: WebSocket):
             elif msg_type == "get_ocr_engine":
                 await websocket.send_json(await asyncio.to_thread(_ocr_engine_state_frame))
 
+            elif msg_type == "set_compact_percent":
+                await websocket.send_json(await _set_compact_percent_from_ui(data.get("percent")))
             elif msg_type == "set_ocr_engine":
                 await websocket.send_json(await _set_ocr_engine_from_ui(data.get("engine")))
                 await websocket.send_json({"type": "status", **get_status()})

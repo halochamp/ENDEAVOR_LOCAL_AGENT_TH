@@ -14,6 +14,7 @@ if ROOT not in sys.path:
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 import graph
+import react
 import tool_claim_guard as guard
 
 BOUND = {"plot", "read_image", "web_search", "bash"}
@@ -90,9 +91,9 @@ class Directive(unittest.TestCase):
 
     def patched(self, text: str):
         msgs, seeded = graph._force_plan_or_directive([HumanMessage(content=text)])
-        return msgs[-1].content, seeded
+        return react.render_turn_notes(msgs)[-1].content, seeded
 
-    def test_a_chart_request_gets_the_directive_in_its_own_turn_and_nothing_is_persisted(self) -> None:
+    def test_a_chart_request_gets_the_directive_in_its_own_turn(self) -> None:
         content, seeded = self.patched("วาดกราฟยอดขายให้หน่อย")
         self.assertTrue(content.startswith("[CHART DIRECTIVE"))
         self.assertTrue(content.endswith("วาดกราฟยอดขายให้หน่อย"))

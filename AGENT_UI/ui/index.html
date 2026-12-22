@@ -129,7 +129,7 @@ body {
   height: 38px;
   display: flex; align-items: center; gap: 10px;
   flex-wrap: nowrap; min-width: 0; overflow: hidden;  /* one line always: narrow windows drop detail instead of wrapping */
-  -webkit-app-region: drag;
+  user-select: none; -webkit-user-select: none; cursor: default;  /* moved by ui/bridge.js: hold to drag, double click to zoom */
   flex-shrink: 0;
 }
 .h-title { font-size: 12px; font-weight: 600; color: var(--text-bright); white-space: nowrap; flex: 0 0 auto; }
@@ -158,14 +158,13 @@ body {
 .skill-badge {
   font-size: 10px; padding: 2px 8px; border-radius: 3px;
   background: transparent; color: var(--accent); border: 1px solid var(--accent);
-  -webkit-app-region: no-drag; cursor: pointer;
+  cursor: pointer;
 }
 .skill-badge:hover { background: var(--accent-tint); }
 .h-btn {
   background: none; border: 1px solid var(--border);
   color: var(--text-dim); border-radius: 4px;
   padding: 3px 9px; font-size: 10px; cursor: pointer;
-  -webkit-app-region: no-drag;
 }
 .h-btn:hover { background: var(--bg3); color: var(--text); }
 
@@ -187,7 +186,6 @@ body {
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 3px; color: var(--text-faint);
   transition: background 0.12s, color 0.12s;
-  -webkit-app-region: no-drag;
 }
 .icon-btn:hover { background: var(--bg3); color: var(--text-dim); }
 .icon-btn.active { background: var(--accent-tint-strong); color: var(--accent); }
@@ -566,9 +564,20 @@ body {
 #ctx-pct  { min-width: 30px; }
 #ctx-pct.warn   { color: var(--orange); }
 #ctx-pct.danger { color: var(--red); }
-#ctx-graph { letter-spacing: 1px; color: var(--divider); }
-#ctx-graph .filled { color: var(--accent); }
-#ctx-chars { color: var(--text-faint); margin-left: 4px; }
+#ctx-graph {
+  display: flex; flex: 0 1 260px; min-width: 80px; height: 8px; overflow: hidden;
+  border-radius: 4px; background: var(--divider);
+}
+#ctx-graph i { flex: none; width: 0; }
+#ctx-graph .system { background: #e5484d; }
+#ctx-graph .tools  { background: #f76b15; }
+#ctx-graph .chat   { background: #f5c518; }
+#ctx-tokens { color: var(--text-faint); margin-left: 4px; }
+#ctx-compact { margin-left: auto; white-space: nowrap; }
+#ctx-compact select {
+  font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 4px; padding: 0 2px;
+}
 
 /* ── Thinking spinner bubble ───────────────────────────── */
 .thinking-bubble { padding: 8px 12px; display: flex; flex-direction: column; gap: 3px; }
@@ -781,6 +790,8 @@ body { font-size: 14px; }
 .app-card.active { border: 2px solid var(--accent); padding: 13px 15px; }
 .app-card-title { font-weight: 600; font-size: 15px; }
 .app-card-sub { font-size: 12px; color: var(--text-dim); }
+/* the page scrolls, its blocks never shrink: a block with overflow:hidden (.model-list) was squeezed and cut off instead */
+.settings-body > * { flex-shrink: 0; }
 /* model page */
 .model-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .model-machine { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--text-dim); }
@@ -802,6 +813,13 @@ body { font-size: 14px; }
 .fit-ok { color: var(--green); } .fit-tight { color: #9a5b00; } .fit-no { color: var(--red); }
 .model-status { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 13px; }
 .model-status .ok { color: var(--green); font-weight: 500; }
+.model-delete { color: var(--red); }
+.model-delete:disabled { opacity: 0.4; cursor: default; }
+.model-confirm { position: fixed; inset: 0; background: var(--overlay); z-index: 110; display: flex; align-items: center; justify-content: center; }
+.model-confirm-box { background: var(--bg2); border: 1px solid var(--divider); border-radius: 12px; padding: 18px 20px; width: min(460px, 86vw); display: flex; flex-direction: column; gap: 8px; font-size: 13px; box-shadow: 0 24px 64px var(--shadow); }
+.model-confirm-title { font-size: 15px; font-weight: 600; }
+.model-confirm-paths { font-size: 11px; color: var(--text-dim); overflow-wrap: anywhere; max-height: 30vh; overflow-y: auto; }
+.model-confirm-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .model-status .err { color: var(--red); font-size: 12px; text-align: right; }
 .model-status .muted { color: var(--text-dim); font-size: 12px; }
 @media (max-width: 760px) { .model-row { grid-template-columns: 1fr; } .model-status { align-items: flex-start; } #main.page-apps #apps-bar { grid-template-columns: 1fr; } }
@@ -1116,8 +1134,12 @@ body { font-size: 14px; }
     <div id="messages"></div>
     <div id="ctx-bar">
       <span id="ctx-pct">0%</span>
-      <span id="ctx-graph">░░░░░░░░░░░░░░░░░░</span>
-      <span id="ctx-chars">0 / 0</span>
+      <span id="ctx-graph"><i class="system"></i><i class="tools"></i><i class="chat"></i></span>
+      <span id="ctx-tokens">0 / 0</span>
+      <label id="ctx-compact" title="เมื่อ context เต็มถึงจุดนี้ agent จะย่อบทสนทนาเก่าก่อนเริ่มตอบครั้งถัดไป (เพดานคือเลขท้ายแถบ: 128k token หรือน้อยกว่าถ้าโมเดลใช้ RAM มาก เกินแล้วข้อความเก่าสุดหลุดออก)">compact ที่
+        <select id="ctx-compact-percent">
+          <option>30</option><option>40</option><option selected>50</option><option>60</option><option>70</option><option>80</option>
+        </select>%</label>
     </div>
     <div id="suggest-list"></div>
     <div id="pin-badge">

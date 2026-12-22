@@ -24,8 +24,10 @@ import user_settings
 import graph as _graph
 import planner as _planner
 from graph import build_graph, force_compact, rewarm_after_compact, summarize_history
-from react import get_system_prompt, ctx_stats as _ctx_stats
-from config import RECURSION_LIMIT, CONTEXT_MAX_CHARS
+from react import get_system_prompt
+import context_budget
+from context_budget import ctx_stats as _ctx_stats
+from config import RECURSION_LIMIT
 from model_runtime import (
     reconcile_runtime_server,
     restart_owner_model_server,
@@ -1058,13 +1060,12 @@ def main() -> None:
             if "error" in result:
                 print(f" ⚠️  {result['error']}\n")
             else:
-                _max = _ctx_stats.get("max_chars", 1) or 1
+                _max = context_budget.max_tokens()
                 pct_before = result["before"] / _max * 100
                 pct_after  = result["after"]  / _max * 100
                 print_compact_notice(result["cut"])
-                print(f" บีบอัด context: {result['before']:,} → {result['after']:,} chars  ({pct_before:.0f}% → {pct_after:.0f}%)\n")
-                _ctx_stats["chars"] = result["after"]
-                update_ctx_info(result["after"], CONTEXT_MAX_CHARS)
+                print(f" บีบอัด context: {result['before']:,} → {result['after']:,} tokens  ({pct_before:.0f}% → {pct_after:.0f}%)\n")
+                update_ctx_info(*context_budget.snapshot())
                 _seed_msgs = list(app.get_state(cfg).values.get("messages", []))
                 _threading.Thread(target=rewarm_after_compact, args=(app, _db_conn, _seed_msgs), daemon=True).start()
             continue
@@ -1077,8 +1078,8 @@ def main() -> None:
                 _purge_thread(_db_conn, thread_id)
             thread_id = str(uuid.uuid4())
             cfg = {"recursion_limit": RECURSION_LIMIT, "configurable": {"thread_id": thread_id}}
-            _ctx_stats["chars"] = 0
-            update_ctx_info(0, CONTEXT_MAX_CHARS)
+            context_budget.note_state([])
+            update_ctx_info(*context_budget.snapshot())
             print(" เคลียร์ context แล้ว — เริ่ม session ใหม่\n")
             continue
 
@@ -1113,7 +1114,7 @@ def main() -> None:
             + _command_completion_tokens("cli")
         )
 
-        update_ctx_info(_ctx_stats["chars"], CONTEXT_MAX_CHARS)
+        update_ctx_info(*context_budget.snapshot())
         compact_n = _ctx_stats["compact_msg"]
         _ctx_stats["compact_msg"] = None
         if compact_n:

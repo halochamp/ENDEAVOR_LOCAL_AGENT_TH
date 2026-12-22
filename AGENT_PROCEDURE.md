@@ -114,6 +114,22 @@ When changing persistence:
 - do not commit runtime databases, logs, or user memory;
 - handle corruption/missing state fail-safely.
 
+### Prompt cache and context size
+
+The product is one long conversation, and the model server reuses its prompt cache only when the new prompt starts with
+exactly the same bytes. So:
+
+- text that changes per turn (date, context status, directives) is stored once with that turn's message
+  (`react.render_turn_notes`) and never rewritten in a later turn; `HumanMessage.content` stays what the user typed;
+- old messages are dropped in one large cut, not a little every turn, and the cut is a pure function of the messages;
+- helper requests (summary, planner, profile) use the background tenant, so they cannot evict the conversation's snapshots;
+- a new model slot needs `cache_limit_bytes` and an `apc_memory_max_gb` larger than its snapshot, else reuse is refused.
+
+Tests: `tests/test_prompt_stability.py`, `tests/test_context_budget.py`, `tests/test_apc_contract.py`. Two need a model-server
+Python (mlx-vlm), without loading a model, and are skipped elsewhere: `<server python> -I tests/test_ram_limit.py` (0.7.10 and
+0.8.4) and `<0.8.4 python> -I tests/test_qwen4_qsa_zero_copy.py`. On the live server the check is `cached_tokens` in
+`logs/model_server.log`: from the second turn on it must be close to `prompt_tokens`.
+
 ## 9. Standing triggers / awake engine
 
 Standing triggers can cause work without a new interactive prompt, so changes require extra care.
@@ -126,6 +142,17 @@ Preserve:
 - safe shutdown/restart lifecycle;
 - no accidental duplicate firing from multiple runtime paths;
 - the same auth/tool/sandbox restrictions as interactive work.
+
+How it works now (`tests/test_awake.py`):
+
+- registry and result files live in `workspace/_awake/`; files that an older version left in the workspace root are moved
+  there, a user's own `awake/` folder is never touched, and an unreadable registry is kept beside the new one;
+- `every`/`times`/`file` jobs with `max_runs` stop by themselves; a run that failed because the model server was down does
+  not count;
+- when a trigger fires the chat shows the exact instruction (websocket event `awake_command`) before the answer, and a
+  failed run says so;
+- an unattended turn has the smaller `computer` scope. The scope is read from the `[AWAKE:` marker at the start of the
+  message: never put any text in front of it.
 
 Do not make background execution a bypass around user-facing safety boundaries.
 
