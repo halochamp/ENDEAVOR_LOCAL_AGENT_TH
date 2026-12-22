@@ -24,8 +24,10 @@ import user_settings
 import graph as _graph
 import planner as _planner
 from graph import build_graph, force_compact, rewarm_after_compact, summarize_history
-from react import get_system_prompt
+from react import get_system_prompt, render_turn_notes
+import cli_extras
 import context_budget
+import generation_meter
 from context_budget import ctx_stats as _ctx_stats
 from config import RECURSION_LIMIT
 from model_runtime import (
@@ -80,7 +82,7 @@ from ui_cli import (
     print_cli_help, print_runtime_status,
     print_edit_access_menu,
     print_startup_hint,
-    setup_skill_completer, update_ctx_info, print_compact_notice,
+    setup_skill_completer, set_ctx_source, print_context_parts, print_compact_notice,
     _SPINNER_LABELS,
     PHASE_THINKING, PHASE_EXECUTING, PHASE_SYNTH,
     C_ARROW, C_GREEN, C_WARN, C_META, R,
@@ -239,6 +241,9 @@ class _UICallback(BaseCallbackHandler):
     def on_llm_error(self, error, *, run_id, **kwargs) -> None:
         self._timer.cancel()
 
+    def on_llm_new_token(self, token: str, **kwargs) -> None:
+        generation_meter.note(token, kwargs)
+
     def on_tool_start(self, serialized, input_str, *, run_id, **kwargs) -> None:
         name = serialized.get("name", "")
         args = _parse_tool_args(input_str, kwargs)
@@ -347,6 +352,18 @@ def _run_turn(app, q: str, cfg: dict, *, thread_id: str, saver, db_conn,
             on_final=_on_final,
         )
 
+    except KeyboardInterrupt:  # not an Exception: without this, Ctrl+C during a turn closed the whole CLI
+        ui_cb._timer.cancel()
+        t.stop()
+        set_progress_callback(None)
+        set_phase_callback(None)
+        set_plan_callback(None)
+        if logger:
+            logger.log("cancelled", {}, turn_id=turn_id)
+            logger.flush()
+        print("\n\n [ยกเลิก] — กลับสู่ prompt\n")
+        return
+
     except Exception as e:
         t.stop()
         set_progress_callback(None)
@@ -448,6 +465,15 @@ def _apply_cli_pin_action(
                 raise ValueError("ไม่พบ path นี้ในรายการ Pin") from exc
         return [path for idx, path in enumerate(current) if idx != index]
     raise ValueError("usage: /pin list | add <path...> | remove <index|path> | clear")
+
+
+def _context_view() -> dict:
+    """What the bottom bar shows; read on every redraw, so it is live during a turn."""
+    tokens, max_tokens = context_budget.snapshot()
+    system, tools = context_budget.static_parts()
+    return {"tokens": tokens, "max_tokens": max_tokens, "system": system, "tools": tools,
+            "tps": generation_meter.tokens_per_second(), "thinking": generation_meter.is_thinking(),
+            "compact": user_settings.compact_percent()}
 
 
 def _cli_runtime_snapshot() -> tuple[dict, dict, dict]:
@@ -716,6 +742,12 @@ def main() -> None:
     # user's real first turn hits a cached system segment instead of a cold ~16k prefill.
     _WARM_THREAD_ID = "__cache_warm__"
     _warm_llm_ready = _threading.Event()
+    _turn_running = _threading.Event()
+
+    def _recount_context() -> None:
+        """Count what the next turn carries: at the start, after a stopped turn, a model change or a loaded history."""
+        messages = list((app.get_state(cfg).values or {}).get("messages", []))
+        context_budget.note_state(render_turn_notes(messages))
 
     def _warm_llm_cache():
         try:
@@ -729,6 +761,10 @@ def main() -> None:
         finally:
             try:
                 _purge_thread(_db_conn, _WARM_THREAD_ID)
+                if not _turn_running.is_set():
+                    _recount_context()  # the bar must not keep the warm-up's own "hi"
+            except Exception:
+                pass
             finally:
                 _warm_llm_ready.set()
 
@@ -797,6 +833,38 @@ def main() -> None:
         )
         return "applied"
 
+    def _ask_user(question: str) -> str:
+        print(f"   {C_WARN}{question}{R}")
+        return prompt_user() or ""
+
+    def _set_internet(wanted: bool) -> bool:
+        """Save the choice and rebuild the agent with or without web tools; on failure both go back."""
+        if not _warm_llm_ready.is_set():
+            with Spinner("กำลังรอ model cache…"):
+                _warm_llm_ready.wait()
+        previous = online
+
+        def bind(value: bool) -> None:
+            nonlocal online, active_tools
+            online, active_tools = value, _get_active_tools(value)
+            _rebuild_for_runtime_change()
+
+        try:
+            user_settings.set_internet(wanted)
+            bind(wanted)
+        except Exception as exc:
+            try:
+                user_settings.set_internet(previous)
+                bind(previous)
+            except Exception as restore_exc:
+                raise SystemExit("Internet mode rollback failed; restart the CLI before continuing") from restore_exc
+            print(f" {C_WARN}⚠ สลับโหมด Internet ไม่สำเร็จ ใช้ค่าเดิมต่อ: {exc}{R}\n")
+            return False
+        _warm_llm_ready.clear()
+        _threading.Thread(target=_warm_llm_cache, daemon=True).start()
+        return True
+
+    set_ctx_source(_context_view)
     _print_runtime_header()
     print_startup_hint()
     _reg = _load_skill_registry()
@@ -813,6 +881,11 @@ def main() -> None:
                 f"{config.get_model_label()} · Think {config.get_thinking_budget_label()} · "
                 f"{config.get_thinking_budget()} · {config.get_server_mode()} :{config.get_server_port()}\n"
             )
+        if user_settings.internet_online() != online:  # changed in the desktop app's Settings
+            if _set_internet(user_settings.internet_online()):
+                print(f" {C_META}↻ Internet: {'Online' if online else 'Offline'} (ตั้งจากแอป desktop){R}\n")
+        if _ctx_stats.get("stale"):
+            _recount_context()
         q = prompt_user(mode=_active_skill)
         if q is None:
             # Ctrl+D (EOF) — deliberate exit gesture, same as /exit at top level.
@@ -839,6 +912,12 @@ def main() -> None:
                 _purge_thread(_db_conn, thread_id)
             break
 
+        # "/compact" alone compacts now (below); "/compact 70" sets when it happens by itself
+        if command and (command["name"] != "compact" or command["args"]) and cli_extras.handle(
+                command["name"], command["args"], ask=_ask_user, set_internet=_set_internet,
+                ensure_server=_ensure_server_alive):
+            continue
+
         if command and command["name"] == "help":
             if command["args"]:
                 print(f" {C_WARN}⚠ usage: /help{R}\n")
@@ -852,6 +931,7 @@ def main() -> None:
             else:
                 settings, server_status, control = _cli_runtime_snapshot()
                 print_runtime_status(settings, server_status, control)
+                print_context_parts(_context_view())
             continue
 
         if command and command["name"] == "attach":
@@ -916,6 +996,7 @@ def main() -> None:
                 loaded_msgs, loaded_chars, total_pairs = _load_history_pairs(saver)
                 if loaded_msgs:
                     app.update_state(cfg, {"messages": loaded_msgs})
+                    _ctx_stats["stale"] = True
                 loaded_pairs = sum(1 for m in loaded_msgs if hasattr(m, "type") and m.type == "human")
                 _hist_cfg = {"recursion_limit": RECURSION_LIMIT, "configurable": {"thread_id": _MEMORY_THREAD}}
                 hist = summarize_history(app, _hist_cfg)
@@ -1052,9 +1133,6 @@ def main() -> None:
             continue
 
         if command and command["name"] == "compact":
-            if command["args"]:
-                print(f" {C_WARN}⚠ usage: /compact{R}\n")
-                continue
             with Spinner("🗜️  กำลังบีบอัด context…"):
                 result = force_compact(app, cfg)
             if "error" in result:
@@ -1065,7 +1143,6 @@ def main() -> None:
                 pct_after  = result["after"]  / _max * 100
                 print_compact_notice(result["cut"])
                 print(f" บีบอัด context: {result['before']:,} → {result['after']:,} tokens  ({pct_before:.0f}% → {pct_after:.0f}%)\n")
-                update_ctx_info(*context_budget.snapshot())
                 _seed_msgs = list(app.get_state(cfg).values.get("messages", []))
                 _threading.Thread(target=rewarm_after_compact, args=(app, _db_conn, _seed_msgs), daemon=True).start()
             continue
@@ -1079,7 +1156,6 @@ def main() -> None:
             thread_id = str(uuid.uuid4())
             cfg = {"recursion_limit": RECURSION_LIMIT, "configurable": {"thread_id": thread_id}}
             context_budget.note_state([])
-            update_ctx_info(*context_budget.snapshot())
             print(" เคลียร์ context แล้ว — เริ่ม session ใหม่\n")
             continue
 
@@ -1099,13 +1175,17 @@ def main() -> None:
         )
         if not _ensure_server_alive():
             continue
-        _run_cli_turn_with_file_state(
-            _run_turn, app, actual_q, cfg,
-            thread_id=thread_id, saver=saver, db_conn=_db_conn,
-            logger=logger, pins=_cli_pinned_files,
-            attachments=_cli_attachments,
-            system_prompt=get_system_prompt(),
-        )
+        _turn_running.set()
+        try:
+            _run_cli_turn_with_file_state(
+                _run_turn, app, actual_q, cfg,
+                thread_id=thread_id, saver=saver, db_conn=_db_conn,
+                logger=logger, pins=_cli_pinned_files,
+                attachments=_cli_attachments,
+                system_prompt=get_system_prompt(),
+            )
+        finally:
+            _turn_running.clear()
 
         # Reload completer in case agent created a new skill this turn (/build)
         _reg = _load_skill_registry()
@@ -1114,7 +1194,6 @@ def main() -> None:
             + _command_completion_tokens("cli")
         )
 
-        update_ctx_info(*context_budget.snapshot())
         compact_n = _ctx_stats["compact_msg"]
         _ctx_stats["compact_msg"] = None
         if compact_n:

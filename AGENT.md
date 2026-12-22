@@ -26,6 +26,8 @@ Important components documented by the project include:
 - `translate_documents.py` — resumable document → Thai translation pipeline for the desktop app's Translate tab (stable page/block boundaries, checkpointed pause/resume/cancel, protected tokens kept verbatim);
 - `activity_text.py` — redaction and bounding for the Activity log: tool arguments and result previews pass through it before reaching the UI (secrets, private keys, credential URLs and base64 payloads never leave the server);
 - `endeavor_agent.py` — CLI front end;
+- `cli_extras.py` — CLI commands for the desktop app's settings, Model page and document tools; they call the same functions, so put shared logic in those modules, not here;
+- `generation_meter.py` — the one tok/s meter for the server and the CLI;
 - `AGENT_UI/` — Tauri 2 (Rust) desktop front end (left-rail layout, Model page, light theme) with Workspace browsing, `@file` autocomplete, direct PDF to Text, resumable Translate (document → Thai), newest-first activity log with redacted tool arguments/results, `/skill <instruction> @file` composer support, history and runtime Settings;
 - `context_budget.py` — context size in real tokens, the per-model/per-Mac ceiling and the compaction point;
 - `scripts/ram_limit.py` — RAM limit of the model server + agent (the Mac's RAM − 4 GB);

@@ -318,28 +318,28 @@ class ServerRuntimeSyncTests(unittest.TestCase):
         self.assertIn("read-only", result["error"])
 
     def test_generation_rate_uses_observed_interval_with_rolling_two_seconds(self) -> None:
-        with srv._generation_token_lock:
-            old_times = list(srv._generation_token_times)
-            old_runs = set(srv._generation_active_runs)
-            srv._generation_token_times.clear()
-            srv._generation_active_runs.clear()
+        with srv.generation_meter.token_lock:
+            old_times = list(srv.generation_meter.token_times)
+            old_runs = set(srv.generation_meter.active_runs)
+            srv.generation_meter.token_times.clear()
+            srv.generation_meter.active_runs.clear()
         try:
-            srv._generation_run_start("run-a")
+            srv.generation_meter.run_start("run-a")
             for i in range(25):
-                srv._mark_generation_token(now=96.0 + (i * 0.16))
-            self.assertAlmostEqual(srv._generation_tokens_per_second(now=100.0), 6.25)
-            srv._generation_run_end("run-a")
-            self.assertAlmostEqual(srv._generation_tokens_per_second(now=100.0), 6.25)
-            srv._generation_run_start("run-b")
-            self.assertAlmostEqual(srv._generation_tokens_per_second(now=100.0), 6.25)
-            srv._generation_run_end("run-b")
-            self.assertEqual(srv._generation_tokens_per_second(now=105.0), 0.0)
+                srv.generation_meter.mark_token(now=96.0 + (i * 0.16))
+            self.assertAlmostEqual(srv.generation_meter.tokens_per_second(now=100.0), 6.25)
+            srv.generation_meter.run_end("run-a")
+            self.assertAlmostEqual(srv.generation_meter.tokens_per_second(now=100.0), 6.25)
+            srv.generation_meter.run_start("run-b")
+            self.assertAlmostEqual(srv.generation_meter.tokens_per_second(now=100.0), 6.25)
+            srv.generation_meter.run_end("run-b")
+            self.assertEqual(srv.generation_meter.tokens_per_second(now=105.0), 0.0)
         finally:
-            with srv._generation_token_lock:
-                srv._generation_token_times.clear()
-                srv._generation_token_times.extend(old_times)
-                srv._generation_active_runs.clear()
-                srv._generation_active_runs.update(old_runs)
+            with srv.generation_meter.token_lock:
+                srv.generation_meter.token_times.clear()
+                srv.generation_meter.token_times.extend(old_times)
+                srv.generation_meter.active_runs.clear()
+                srv.generation_meter.active_runs.update(old_runs)
 
     def test_generation_meter_counts_reasoning_or_tool_chunks_without_model_specific_tokenizer(self) -> None:
         reasoning = MagicMock()
@@ -357,10 +357,10 @@ class ServerRuntimeSyncTests(unittest.TestCase):
         empty.message.additional_kwargs = {}
         empty.message.tool_call_chunks = []
         empty.message.tool_calls = []
-        self.assertTrue(srv._callback_has_generation_payload("x", {}))
-        self.assertTrue(srv._callback_has_generation_payload("", {"chunk": reasoning}))
-        self.assertTrue(srv._callback_has_generation_payload("", {"chunk": tool}))
-        self.assertFalse(srv._callback_has_generation_payload("", {"chunk": empty}))
+        self.assertTrue(srv.generation_meter.has_payload("x", {}))
+        self.assertTrue(srv.generation_meter.has_payload("", {"chunk": reasoning}))
+        self.assertTrue(srv.generation_meter.has_payload("", {"chunk": tool}))
+        self.assertFalse(srv.generation_meter.has_payload("", {"chunk": empty}))
 
     def test_system_telemetry_is_self_contained_and_portable(self) -> None:
         old_has_psutil = srv._HAS_PSUTIL

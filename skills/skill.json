@@ -11,9 +11,16 @@
     {"name": "attach", "desc": "แนบไฟล์ให้ turn ถัดไป (หนึ่งไฟล์)", "usage": "/attach list | add <path> | clear", "completion": "/attach", "surfaces": ["cli"]},
     {"name": "pin", "desc": "จัดการไฟล์ Pin ที่แนบกับทุก turn ใน session (สูงสุด 10 ไฟล์)", "usage": "/pin list | add <path...> | remove <index|path> | clear", "completion": "/pin", "surfaces": ["cli"]},
     {"name": "pdf_text", "desc": "แปลง PDF เป็น Markdown (.md) ด้วย pipeline เดียวกับ Electron", "usage": "/pdf_text <path> [--rewrite-thai]", "completion": "/pdf_text", "surfaces": ["cli"]},
+    {"name": "translate", "desc": "แปลเอกสารเป็นภาษาไทย (Ctrl+C = พัก สั่งไฟล์เดิมเพื่อทำต่อ)", "usage": "/translate <path>", "completion": "/translate", "surfaces": ["cli"]},
+    {"name": "tts", "desc": "อ่านไฟล์ .txt/.md เป็นไฟล์เสียง", "usage": "/tts <path> [--speed 0.8-1.2] [--voice <id>] | voices", "completion": "/tts", "surfaces": ["cli"]},
+    {"name": "models", "desc": "ดู/ดาวน์โหลด/ลบโมเดล พร้อมความเร็วและเวลาที่เหลือ (ลบต้องยืนยันก่อน)", "usage": "/models [list | download <เลข> | cancel <เลข> | delete <เลข>]", "completion": "/models", "surfaces": ["cli"]},
+    {"name": "internet", "desc": "เปิด/ปิดเครื่องมือเว็บ", "usage": "/internet [on|off]", "completion": "/internet", "surfaces": ["cli"]},
+    {"name": "ocr", "desc": "ดูหรือเลือกตัวอ่านข้อความในภาพ", "usage": "/ocr [apple|openthai]", "completion": "/ocr", "surfaces": ["cli"]},
+    {"name": "awake", "desc": "ดูหรือหยุดงานตั้งเวลา", "usage": "/awake [list | stop <id|all>]", "completion": "/awake", "surfaces": ["cli"]},
     {"name": "menu", "desc": "เปิด mode menu", "usage": "menu", "completion": "menu", "slash": false, "surfaces": ["cli"]},
     {"name": "clear", "desc": "เคลียร์ context — เริ่ม session ใหม่", "usage": "/clear", "completion": "/clear", "surfaces": ["cli", "electron"]},
-    {"name": "compact", "desc": "บีบอัด context ใน session ปัจจุบัน", "usage": "/compact", "completion": "/compact", "surfaces": ["cli", "electron"]},
+    {"name": "compact", "desc": "บีบอัด context ใน session ปัจจุบัน", "usage": "/compact", "completion": "/compact", "surfaces": ["electron"]},
+    {"name": "compact", "desc": "บีบอัด context ตอนนี้ หรือใส่ตัวเลขเพื่อตั้งจุดย่ออัตโนมัติ (%)", "usage": "/compact [30|40|50|60|70|80]", "completion": "/compact", "surfaces": ["cli"]},
     {"name": "history", "desc": "โหลด conversation history เดิม", "usage": "/history", "completion": "/history", "aliases": ["โหลดความจำ", "load history", "โหลด history", "จำเก่า"], "surfaces": ["cli", "electron"]},
     {"name": "exit", "desc": "ออกจาก skill mode; exit / quit / ออก ปิดโปรแกรม", "usage": "/exit", "completion": "/exit", "aliases": ["exit", "quit", "ออก", "บาย"], "surfaces": ["cli", "electron"]}
   ]

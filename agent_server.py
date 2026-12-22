@@ -13,7 +13,6 @@ GET        http://localhost:8765/file   — read file (?path=...)
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import json
 import logging
 import os
@@ -70,7 +69,7 @@ from graph import build_graph, force_compact, rewarm_after_compact, summarize_hi
 from react import get_system_prompt, render_turn_notes as _render_turn_notes
 import context_budget
 from context_budget import ctx_stats as _ctx_stats
-from llm import ThinkingChunk
+import generation_meter
 from runtime_model import (
     active_local_mlx_model as _active_local_mlx_model,
     model_from_process_command as _model_from_process_command,
@@ -159,11 +158,6 @@ _system_telemetry_task: asyncio.Task | None = None
 _internet_probe_task: asyncio.Task | None = None
 _INTERNET_PROBE_SECONDS = float(os.getenv("V2_INTERNET_PROBE_SECONDS", "30"))
 _internet_reachable: bool | None = None
-
-_GENERATION_RATE_WINDOW_SECONDS = 2.0
-_generation_token_times: deque[float] = deque()
-_generation_active_runs: set[str] = set()
-_generation_token_lock = threading.Lock()
 
 _WEB_TOOLS = {
     "web_search", "browse_url", "browser_use", "recall_web",
@@ -874,88 +868,6 @@ async def _model_server_watchdog_loop() -> None:
             log.exception("Agent TH model-server watchdog iteration failed")
 
 
-def _generation_run_start(run_id) -> None:
-    key = str(run_id or "default")
-    with _generation_token_lock:
-        # One Agent turn can contain several adjacent LLM runs. Keep one true
-        # process-level rolling 2s window across those run boundaries; samples
-        # expire only by timestamp, never because another run starts.
-        _generation_active_runs.add(key)
-
-
-def _generation_run_end(run_id) -> None:
-    key = str(run_id or "default")
-    with _generation_token_lock:
-        _generation_active_runs.discard(key)
-
-
-def _generation_run_cleanup(run_ids) -> None:
-    with _generation_token_lock:
-        for run_id in run_ids:
-            _generation_active_runs.discard(str(run_id or "default"))
-
-
-_generation_thinking = False     # the newest generated token belongs to the model's thinking
-
-
-def _mark_generation_token(now: float | None = None, *, thinking: bool = False) -> None:
-    global _generation_thinking
-    _generation_thinking = thinking
-    stamp = time.monotonic() if now is None else float(now)
-    cutoff = stamp - _GENERATION_RATE_WINDOW_SECONDS
-    with _generation_token_lock:
-        _generation_token_times.append(stamp)
-        while _generation_token_times and _generation_token_times[0] < cutoff:
-            _generation_token_times.popleft()
-
-
-def _generation_tokens_per_second(now: float | None = None) -> float:
-    """Return the current model's real streamed-token rate over a rolling 2s window.
-
-    The meter counts generation callbacks, not characters and not a model-specific
-    tokenizer. mlx/OpenAI-compatible streaming emits one callback for each output
-    token/chunk produced by the active model; reasoning/tool-call chunks are counted
-    too when the callback carries generation payload. Before the two-second window
-    fills, divide by the interval actually observed so short generations are not
-    systematically understated. No model ID is assumed.
-    """
-    stamp = time.monotonic() if now is None else float(now)
-    cutoff = stamp - _GENERATION_RATE_WINDOW_SECONDS
-    with _generation_token_lock:
-        while _generation_token_times and _generation_token_times[0] < cutoff:
-            _generation_token_times.popleft()
-        if not _generation_token_times:
-            return 0.0
-        observed_seconds = min(
-            _GENERATION_RATE_WINDOW_SECONDS,
-            max(0.0, stamp - _generation_token_times[0]),
-        )
-        if observed_seconds <= 0.0:
-            return 0.0
-        return len(_generation_token_times) / observed_seconds
-
-
-def _callback_has_generation_payload(token: str, kwargs: dict) -> bool:
-    if token:
-        return True
-    chunk = kwargs.get("chunk")
-    if isinstance(chunk, ThinkingChunk):
-        return True
-    message = getattr(chunk, "message", None)
-    if message is None:
-        return False
-    content = getattr(message, "content", None)
-    if content:
-        return True
-    extra = getattr(message, "additional_kwargs", None) or {}
-    if extra.get("reasoning_content") or extra.get("reasoning"):
-        return True
-    return bool(
-        getattr(message, "tool_call_chunks", None)
-        or getattr(message, "tool_calls", None)
-    )
-
-
 def _portable_ram_used_bytes() -> int | None:
     """Best-effort host RAM usage without machine-specific constants.
 
@@ -1053,7 +965,7 @@ def _collect_system_telemetry() -> dict:
         "ram_total_bytes": _SYSTEM_RAM_TOTAL or None,
         "network_up_bytes_per_second": None,
         "network_down_bytes_per_second": None,
-        "tokens_per_second_2s": _generation_tokens_per_second(),
+        "tokens_per_second_2s": generation_meter.tokens_per_second(),
     }
     if _HAS_PSUTIL and _psutil is not None:
         try:
@@ -1138,7 +1050,7 @@ async def _system_telemetry_loop() -> None:
             else:
                 cached = {
                     **cached,
-                    "tokens_per_second_2s": _generation_tokens_per_second(),
+                    "tokens_per_second_2s": generation_meter.tokens_per_second(),
                 }
 
             if _ctx_stats.get("stale") and not _busy.locked():
@@ -1153,7 +1065,7 @@ async def _system_telemetry_loop() -> None:
             try:
                 await target.send_json({
                     **cached,
-                    "tokens_thinking": _generation_thinking,
+                    "tokens_thinking": generation_meter.is_thinking(),
                     **{f"ctx_{key}": value for key, value in context.items() if key != "type"},
                 })
             except Exception:
@@ -1577,16 +1489,14 @@ class _WSCallback(BaseCallbackHandler):
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         run_key = str(run_id or "default")
         self._generation_runs.add(run_key)
-        _generation_run_start(run_key)
+        generation_meter.run_start(run_key)
         self._timer.start()
         if self._timer.had_tool:
             self._put({"type": "synthesis_start"})
 
     def on_llm_new_token(self, token: str, **kwargs) -> None:
         self._check_cancel()
-        if _callback_has_generation_payload(token, kwargs):
-            _mark_generation_token(thinking=isinstance(kwargs.get("chunk"), ThinkingChunk))
-            context_budget.note_generated()
+        generation_meter.note(token, kwargs)
         if not token:
             return
         run_key = str(kwargs.get("run_id", "default"))
@@ -1629,7 +1539,7 @@ class _WSCallback(BaseCallbackHandler):
     def on_llm_end(self, response, *, run_id, **kwargs):
         self._timer.cancel()
         run_key = str(run_id) if run_id else "default"
-        _generation_run_end(run_key)
+        generation_meter.run_end(run_key)
         self._generation_runs.discard(run_key)
         token_count = self._run_buffers.pop(run_key, 0)
         self._run_json_depth.pop(run_key, None)
@@ -1647,7 +1557,7 @@ class _WSCallback(BaseCallbackHandler):
     def on_llm_error(self, error, *, run_id, **kwargs):
         self._timer.cancel()
         run_key = str(run_id) if run_id else "default"
-        _generation_run_end(run_key)
+        generation_meter.run_end(run_key)
         self._generation_runs.discard(run_key)
         token_count = self._run_buffers.pop(run_key, 0)
         self._run_json_depth.pop(run_key, None)
@@ -1765,7 +1675,7 @@ def _run_agent_sync(
         log.exception("agent error")
         loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "msg": _turn_error_text(e)})
     finally:
-        _generation_run_cleanup(cb._generation_runs)
+        generation_meter.run_cleanup(cb._generation_runs)
         cb._generation_runs.clear()
         try:
             _state.logger.flush()

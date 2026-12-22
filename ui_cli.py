@@ -12,6 +12,7 @@ import threading
 import time
 import itertools
 import re
+import shutil
 
 from prompt_toolkit.application import Application as _Application
 from prompt_toolkit.auto_suggest import AutoSuggest, Suggestion
@@ -22,6 +23,8 @@ from prompt_toolkit.key_binding.defaults import load_key_bindings as _load_kb
 from prompt_toolkit.layout import Layout as _Layout, HSplit as _HSplit, Window as _Window
 from prompt_toolkit.layout.controls import BufferControl as _BufferControl, FormattedTextControl as _FTControl
 from prompt_toolkit.layout.processors import AppendAutoSuggestion as _AppendAutoSuggestion
+
+from rich.cells import cell_len
 
 _skill_completions: list[str] = []
 
@@ -336,40 +339,69 @@ C_GREEN = "\033[38;5;82m"
 C_RED   = "\033[38;5;196m"
 
 # ── Context status bar ────────────────────────────────────────────────────────
-from config import CONTEXT_MAX_TOKENS as _CONTEXT_MAX_TOKENS
-_ctx_info: dict = {"tokens": 0, "max_tokens": _CONTEXT_MAX_TOKENS}
+# Same colours as the desktop bar: system prompt red, tool docstrings orange, conversation yellow.
+C_YELLOW = "\033[38;5;220m"
+_BAR_CELLS = 18
+_ctx_source = None  # () -> dict(tokens, max_tokens, system, tools, tps, thinking, compact)
 
 
-def update_ctx_info(tokens: int, max_tokens: int) -> None:
-    _ctx_info["tokens"] = tokens
-    _ctx_info["max_tokens"] = max_tokens
+def set_ctx_source(source) -> None:
+    """The bar asks `source` on every redraw, so it moves while the model reads, thinks and writes."""
+    global _ctx_source
+    _ctx_source = source
 
 
-def _render_ctx_bar() -> str:
-    tokens = _ctx_info["tokens"]
-    max_t = _ctx_info["max_tokens"]
-    pct   = tokens / max_t * 100 if max_t > 0 else 0
+def fmt_tokens(v: int) -> str:
+    return f"{v / 1000:.1f}k" if v >= 1000 else str(v)
 
-    if pct >= 90:
-        c_pct = C_RED
-    elif pct >= 70:
-        c_pct = C_WARN
-    else:
-        c_pct = C_META
 
-    # Progress bar: 18 blocks
-    filled = round(pct / 100 * 18)
-    bar = "▓" * filled + "░" * (18 - filled)
+def _bar_cells(tokens: int, max_tokens: int, system: int, tools: int) -> tuple[int, int, int]:
+    """Cells for (system, tools, conversation); a part that is there shows at least one cell while there is room."""
+    system = min(system, tokens)
+    tools = min(tools, tokens - system)
+    used = 0
+    cells = []
+    end = 0
+    for part in (system, tools, tokens - system - tools):
+        used += part
+        stop = min(_BAR_CELLS, round(used / max(1, max_tokens) * _BAR_CELLS))
+        stop = min(_BAR_CELLS, max(stop, end + (1 if part > 0 else 0)))
+        cells.append(stop - end)
+        end = stop
+    return tuple(cells)
 
-    def _fmt(v: int) -> str:
-        return f"{v / 1000:.1f}k" if v >= 1000 else str(v)
 
-    return (
+def _render_ctx_bar(live: bool = True) -> str:
+    """live=False: the waiting prompt is redrawn only on a key press, so a speed would stay frozen there."""
+    try:
+        info = _ctx_source() if _ctx_source else {}
+    except Exception:  # display only: never break the prompt or a running turn
+        info = {}
+    tokens, max_t = int(info.get("tokens") or 0), int(info.get("max_tokens") or 0)
+    pct = tokens / max_t * 100 if max_t > 0 else 0
+    c_pct = C_RED if pct >= 90 else C_WARN if pct >= 70 else C_META
+    n_sys, n_tools, n_talk = _bar_cells(tokens, max_t, int(info.get("system") or 0), int(info.get("tools") or 0))
+    empty = _BAR_CELLS - n_sys - n_tools - n_talk
+    line = (
         f" {C_DIM}⎿{R}  "
         f"{c_pct}{pct:.0f}%{R}  "
-        f"{C_DIM}{bar}{R}  "
-        f"{C_META}{_fmt(tokens)} / {_fmt(max_t)} tokens{R}"
+        f"{C_RED}{'▓' * n_sys}{C_ORANGE}{'▓' * n_tools}{C_YELLOW}{'▓' * n_talk}{C_DIM}{'░' * empty}{R}  "
+        f"{C_META}{fmt_tokens(tokens)} / {fmt_tokens(max_t)} tokens{R}"
     )
+    extras = []
+    tps = float(info.get("tps") or 0)
+    if live and tps > 0:
+        extras.append((f"{tps:.0f} tok/s" + (" (คิด)" if info.get("thinking") else ""), C_AGENT))
+    if info.get("compact"):
+        extras.append((f"ย่อที่ {info['compact']}%", C_META))
+    # one terminal row only: the spinner erases a fixed number of lines
+    room = shutil.get_terminal_size((100, 24)).columns - 1 - cell_len(re.sub(r"\033\[[0-9;]*m", "", line))
+    for text, color in extras:
+        room -= cell_len(text) + 3
+        if room < 0:
+            break
+        line += f" {C_DIM}·{R} {color}{text}{R}"
+    return line
 
 
 def print_compact_notice(n_msgs: int) -> None:
@@ -505,6 +537,8 @@ def print_cli_help(builtin_cmds: list | None = None, skills: list | None = None)
             print(f"   {C_ORANGE}/{name}{R}{' ' * pad}{C_HEADER}{desc}{R}")
     else:
         print(f"   {C_META}(ยังไม่มี skill){R}")
+    print(f"\n   {C_META}แถบ context:{R} {C_RED}▓{R} system prompt · {C_ORANGE}▓{R} tools · {C_YELLOW}▓{R} บทสนทนา · tok/s ขณะคิดและตอบ")
+    print(f"   {C_META}Ctrl+C = หยุดงานที่ทำอยู่ · Ctrl+D = ออก{R}")
     print(f" {C_DIM}{'─' * (WIDTH - 2)}{R}")
     print()
 
@@ -541,6 +575,17 @@ def print_runtime_status(settings: dict, server: dict, control: dict) -> None:
     if server.get("error"):
         print(f"   {C_WARN}Status detail: {server['error']}{R}")
     print(f" {C_DIM}{'─' * (WIDTH - 2)}{R}\n")
+
+
+def print_context_parts(info: dict) -> None:
+    """What the context bar is made of, with the colours it uses."""
+    tokens, max_t = int(info.get("tokens") or 0), int(info.get("max_tokens") or 0)
+    system, tools = int(info.get("system") or 0), int(info.get("tools") or 0)
+    talk = max(0, tokens - system - tools)
+    print(f"   {C_META}Context:{R} {fmt_tokens(tokens)} / {fmt_tokens(max_t)} tokens · "
+          f"{C_RED}▓{R} system {fmt_tokens(system)} · {C_ORANGE}▓{R} tools {fmt_tokens(tools)} · "
+          f"{C_YELLOW}▓{R} สนทนา {fmt_tokens(talk)} · ย่ออัตโนมัติที่ {info.get('compact') or '-'}%")
+    print()
 
 
 def print_skill_help(data: dict) -> None:
@@ -608,6 +653,9 @@ def prompt_user(mode: str = "") -> str:
             buf.insert_text(buf.suggestion.text)
 
     @kb.add("c-c")
+    def _clear_line(event):
+        event.app.exit(result="")  # one Ctrl+C too many after stopping a turn must not close the program
+
     @kb.add("c-d")
     def _abort(event):
         event.app.exit(result=None)
@@ -621,7 +669,7 @@ def prompt_user(mode: str = "") -> str:
         _Window(_FTControl(lambda: _ANSI(_BORDER)), height=1),
         input_win,
         _Window(_FTControl(lambda: _ANSI(_BORDER)), height=1),
-        _Window(_FTControl(lambda: _ANSI(_render_ctx_bar())), height=1),
+        _Window(_FTControl(lambda: _ANSI(_render_ctx_bar(live=False))), height=1),
     ])
     app = _Application(
         layout=_Layout(box, focused_element=input_win),

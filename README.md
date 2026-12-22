@@ -122,6 +122,8 @@ agent: [วางแผน → ค้นหาหลายมุม → อ่�
 
 - รันใน terminal — เบา เร็ว เหมาะกับงานที่ต้องทำซ้ำ ๆ หรือเปิดทิ้งไว้นาน ๆ
 - ระหว่าง agent ทำงาน จะเห็น **spinner 2 บรรทัด** ตลอดเวลา พร้อม context status bar แบบ real-time
+- แถบ context นับ token จริงและขยับระหว่างเทิร์น: สีแดง = system prompt, สีส้ม = tools, สีเหลือง = บทสนทนา พร้อม tok/s (มีคำว่า "(คิด)" ขณะโมเดลคิด) และจุดย่ออัตโนมัติ
+- **Ctrl+C** หยุดเทิร์นหรืองานที่กำลังทำแล้วกลับมาที่ช่องพิมพ์; **Ctrl+D** หรือ `exit` ปิดโปรแกรม
 - พิมพ์ `menu` → **Model / Think Budget / Port** เพื่อเลือก model, ระดับ Low 256 / Medium 512 / High 1024 (ค่าเริ่มต้น) / xhigh 2048 / Max 4096 และ Model Server Port จาก config กลางเดียวกับ Desktop app
 - CLI ใช้ owner state เดียวกับ Desktop app; ใน `Standalone` Agent TH จะ start/reconcile/restart model server ของตัวเองได้โดยตรงและเคารพ intentional Stop
 - ถ้า runtime อยู่ใน `Shared MAX` Model จะถูกล็อกตาม model ที่ MAX VLM โหลดอยู่; Think Budget ของ TH ยังเปลี่ยนได้ แต่ CLI จะไม่เปลี่ยนหรือหยุด process ของ MAX
@@ -217,6 +219,8 @@ START → react (agent คุมเองทั้งหมด) → END
 | **`llm.py`** | สร้าง `ChatOpenAI` client ชี้ไปที่ `mlx_vlm.server` (OpenAI-compatible API) |
 | **`translate_documents.py`** | pipeline แปลเอกสารเป็นภาษาไทยแบบมี checkpoint (พัก/ทำต่อ/ยกเลิก) สำหรับ tab Translate |
 | **`activity_text.py`** | redact และจำกัดขนาด arguments/ผลลัพธ์ของ tool ก่อนแสดงใน Activity log |
+| **`cli_extras.py`** | คำสั่ง CLI ที่เรียกฟังก์ชันเดียวกับ Desktop app — โมเดล, แปลเอกสาร, เสียง, Internet, OCR, Awake |
+| **`generation_meter.py`** | ตัววัด tok/s ตัวเดียวที่ CLI และ Desktop app ใช้ร่วมกัน |
 | **`runtime_common.py`** | infra ร่วมระหว่าง CLI กับ Desktop app/backend — memory store, liveness check, skill detection (single source of truth ตาม Dual-Path Prohibition) |
 | **`context_budget.py`** | นับ token ของ context, เพดานตามโมเดลและ RAM, จุด compact |
 | **`awake_engine.py`** | daemon thread คอยเช็ค standing trigger ที่ตั้งไว้ผ่าน `awake` tool (file/every/times/once) — fire แล้วส่ง query เข้า agent เองโดยไม่ต้องมีคนพิมพ์; สถานะเก็บที่ `workspace/_awake/` |
@@ -539,8 +543,18 @@ menu          เปิด mode menu
 /pin remove <index|path>  เอาไฟล์ออกจาก Pin
 /pin clear    ล้าง Pin ทั้งหมด
 /pdf_text "<path>" [--rewrite-thai]  แปลง PDF ผ่าน pipeline เดียวกับ Desktop app
+/translate "<path>"    แปลเอกสารเป็นภาษาไทย (Ctrl+C = พัก; สั่งไฟล์เดิมเพื่อทำต่อ)
+/tts "<path>" [--speed 0.8-1.2] [--voice <id>]  อ่านไฟล์ .txt/.md เป็นไฟล์เสียง (/tts voices ดูรายชื่อเสียง)
+/models       ดูโมเดลที่ใช้ได้ พร้อมสถานะและพื้นที่ดิสก์
+/models download <เลข>  ดาวน์โหลด พร้อมความเร็วและเวลาที่เหลือ (Ctrl+C = กลับไปคุยต่อ การโหลดไม่หยุด)
+/models cancel <เลข>    หยุดดาวน์โหลด (เก็บส่วนที่ได้แล้วไว้โหลดต่อ)
+/models delete <เลข>    ลบโมเดลหรือไฟล์ที่โหลดค้าง (แสดงโฟลเดอร์และถามยืนยันก่อน)
+/internet [on|off]      เปิด/ปิดเครื่องมือเว็บ (ค่าเดียวกับ Settings ของ Desktop app)
+/ocr [apple|openthai]   ดูหรือเลือกตัวอ่านข้อความในภาพ
+/awake [list | stop <id|all>]  ดูหรือหยุดงานตั้งเวลา (งานจะทำงานเมื่อ Desktop app เปิดอยู่)
 /history      โหลด conversation history เดิม
-/compact      บีบอัด context
+/compact      บีบอัด context ตอนนี้
+/compact 70   ตั้งจุดย่ออัตโนมัติ (30, 40, 50, 60, 70 หรือ 80%)
 /clear        เริ่ม session ใหม่
 /exit         ออกจาก skill mode
 exit / ออก   ปิดโปรแกรม
