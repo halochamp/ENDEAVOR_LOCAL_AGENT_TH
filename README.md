@@ -32,6 +32,7 @@ Local AI เปรียบเหมือนปืนพกส่วนตั�
 ## สารบัญ
 
 - [บทนำ](#บทนำ)
+- [จุดเด่น: SSD Stream ที่ GPU หาผู้เชี่ยวชาญเอง](#จุดเด่น-ssd-stream-ที่-gpu-หาผู้เชี่ยวชาญเอง)
 - [เริ่มใช้งานเร็ว (Quick Start)](#เริ่มใช้งานเร็ว-quick-start)
 - [ENDEAVOR Agent ทำอะไรได้บ้าง?](#endeavor-agent-ทำอะไรได้บ้าง)
 - [UI ที่มีให้ (2 แบบ)](#ui-ที่มีให้-2-แบบ)
@@ -48,6 +49,25 @@ Local AI เปรียบเหมือนปืนพกส่วนตั�
 - [ต่อยอดได้ยังไง?](#ต่อยอดได้ยังไง)
 - [License](#license)
 - [ผู้พัฒนา](#ผู้พัฒนา)
+
+---
+
+## จุดเด่น: SSD Stream ที่ GPU หาผู้เชี่ยวชาญเอง
+
+โมเดล MoE 35B มีผู้เชี่ยวชาญ (expert) ชั้นละ 256 ตัว แต่ใช้จริงแค่ 8 ตัวต่อชั้นต่อหนึ่ง token โหมด **SSD Stream** จึงเก็บไว้ใน RAM ชั้นละ 64 ตัว ที่เหลืออยู่บน SSD
+
+วิธีทั่วไปต้องให้ GPU หยุดทุกชั้นเพื่อรอ CPU เปิดตารางว่า expert อยู่ตรงไหน รวม 40 ครั้งต่อหนึ่ง token ใน Agent TH **GPU เปิดตารางเอง** และรอ CPU เฉพาะตอนที่ต้องอ่าน expert จาก SSD จริง ๆ
+
+| โมเดล | SSD Stream เดิม | SSD Stream ตอนนี้ | โหลดทั้งตัว (AR) |
+|---|---|---|---|
+| Qwen4 35B | 25 tok/s | **36 tok/s, RAM ราว 8 GB** | 41 tok/s, RAM ราว 20 GB |
+| Qwen3.6 35B | 34 tok/s | **63 tok/s, RAM ราว 7.5 GB** | 80 tok/s, RAM ราว 19 GB |
+
+- **คำตอบเหมือนเดิมทุกตัวอักษร** (เทียบที่ temperature 0): เปลี่ยนแค่วิธีหา expert ไม่ได้ข้าม expert หรือลดความละเอียดของโมเดล
+- **ทดสอบตัวเองทุกครั้งที่เปิดโมเดล** ถ้าเครื่องไม่รองรับจะกลับไปใช้วิธีเดิมเอง
+- วัดบน Mac M5 RAM 48 GB ที่ prompt ราว 6,000 token เครื่องอื่นและบทสนทนายาวจะได้ตัวเลขต่างไป
+
+โค้ดอยู่ใน `scripts/qwen4_expert_stream.py` เปิดใช้ด้วย `expert_gpu_resolve` ใน `model_slots.json` แนวคิดตั้งต้นมาจาก [Magnitude](https://github.com/magnitudedev/magnitude) (Apache-2.0) ส่วนโค้ดสำหรับ MLX เขียนขึ้นใหม่ อ่านหลักการพร้อมภาพที่ [haloendeavor.com](https://haloendeavor.com/docs/local-agent-th/local-agent-th-gpu-expert-lookup/)
 
 ---
 
